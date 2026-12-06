@@ -1,15 +1,15 @@
 <div class="container">
   <h1>{{ title }}</h1>
 
-  <div
-    id="status"
-    class="status"
-    [ngClass]="{
-      'connected': status() === 'connected',
-      'disconnected': status() === 'disconnected',
-      'reconnecting': status() === 'reconnecting'
-    }">
-    Status: {{ status() | titlecase }}
+  <div id="status" [class]="`status ${status()}`">
+    Status: {{ statusLabel() }}@if (reconnecting() && reconnectAttempt() > 0) { (attempt {{ reconnectAttempt() }})}
+  </div>
+  <div id="transport" class="transport">Transport: {{ transportKind() ?? '-' }}</div>
+  <!-- nggorpc/signals: injectConnection() -->
+  <div class="transport">
+    Reconnect attempt: <span id="reconnectAttempt">{{ reconnectAttempt() }}</span>
+    &middot; connected: <span id="isConnected">{{ connected() }}</span>
+    &middot; auth failed: <span id="isAuthFailed">{{ authFailed() }}</span>
   </div>
 
   <!-- Unary RPC Section -->
@@ -19,14 +19,14 @@
       <input
         id="greetingNameInput"
         type="text"
-        [(ngModel)]="greetingName"
+        [formField]="greeting.name"
         placeholder="Enter name"
         class="name-input">
         <button
           id="sayHelloBtn"
           class="start"
           (click)="sayHello()"
-          [disabled]="status() !== 'connected'">
+          [disabled]="!connected()">
           Say Hello
         </button>
       </div>
@@ -46,14 +46,14 @@
           id="startBtn"
           class="start"
           (click)="startTicker()"
-          [disabled]="isTickerActive">
+          [disabled]="ticker.active()">
           Start Ticker
         </button>
         <button
           id="stopBtn"
           class="stop"
-          (click)="stopTicker()"
-          [disabled]="!isTickerActive">
+          (click)="ticker.stop()"
+          [disabled]="!ticker.active()">
           Stop Ticker
         </button>
       </div>
@@ -80,14 +80,14 @@
               id="startStream1Btn"
               class="start"
               (click)="startStream1()"
-              [disabled]="stream1Active()">
+              [disabled]="stream1.active()">
               Start
             </button>
             <button
               id="stopStream1Btn"
               class="stop"
-              (click)="stopStream1()"
-              [disabled]="!stream1Active()">
+              (click)="stream1.stop()"
+              [disabled]="!stream1.active()">
               Stop
             </button>
           </div>
@@ -101,14 +101,14 @@
               id="startStream2Btn"
               class="start"
               (click)="startStream2()"
-              [disabled]="stream2Active()">
+              [disabled]="stream2.active()">
               Start
             </button>
             <button
               id="stopStream2Btn"
               class="stop"
-              (click)="stopStream2()"
-              [disabled]="!stream2Active()">
+              (click)="stream2.stop()"
+              [disabled]="!stream2.active()">
               Stop
             </button>
           </div>
@@ -128,14 +128,14 @@
           <input
             id="signalGreetingNameInput"
             type="text"
-            [(ngModel)]="signalGreetingName"
+            [formField]="signalGreeting.name"
             placeholder="Enter name"
             class="name-input">
           <button
             id="sayHelloSignalBtn"
             class="start"
             (click)="sayHelloWithSignal()"
-            [disabled]="status() !== 'connected'">
+            [disabled]="!connected()">
             Say Hello (Signal)
           </button>
         </div>
@@ -152,14 +152,14 @@
             id="startSignalStreamBtn"
             class="start"
             (click)="startSignalStream()"
-            [disabled]="signalStreamActive()">
+            [disabled]="signalStream.active()">
             Start Stream (Signal)
           </button>
           <button
             id="stopSignalStreamBtn"
             class="stop"
-            (click)="stopSignalStream()"
-            [disabled]="!signalStreamActive()">
+            (click)="signalStream.stop()"
+            [disabled]="!signalStream.active()">
             Stop Stream (Signal)
           </button>
         </div>
@@ -226,5 +226,72 @@
           <div id="spRpcResult">{{ spRpcResult() }}</div>
         </div>
       </div>
+    </div>
+      <!-- Streaming Lab: requestStream / clientStream / bidiStream / resilientStream -->
+    <div class="section">
+      <h2>Streaming Lab</h2>
+      <div class="input-group">
+        <input id="labNameInput" type="text" [formField]="labName.name" placeholder="Name" class="name-input">
+      </div>
+
+      <div class="subsection">
+        <h3>Client streaming (SayHelloClientStream, one message per click)</h3>
+        <div class="button-group">
+          <button id="csStartBtn" class="start" (click)="clientStreamLab.start()" [disabled]="clientStreamLab.status() === 'open'">Open client stream</button>
+          <button id="csSendBtn" (click)="clientStreamLab.send(labName.name().value())" [disabled]="clientStreamLab.status() !== 'open'">Send name</button>
+          <button id="csCompleteBtn" (click)="clientStreamLab.complete()" [disabled]="clientStreamLab.status() !== 'open'">Complete client stream</button>
+          <button id="csCancelBtn" class="stop" (click)="clientStreamLab.cancel()" [disabled]="clientStreamLab.status() !== 'open'">Cancel client stream</button>
+        </div>
+        <div>Status: <span id="csStatus">{{ clientStreamLab.status() }}</span> &middot; sent: <span id="csSent">{{ clientStreamLab.sent() }}</span></div>
+        <div>Result: <span id="csResult">{{ clientStreamLab.result() }}</span></div>
+      </div>
+
+      <div class="subsection">
+        <h3>Bidirectional streaming (SayHelloBidirectional)</h3>
+        <div class="button-group">
+          <button id="bidiStartBtn" class="start" (click)="bidiLab.start()" [disabled]="bidiLab.status() === 'open'">Open bidi stream</button>
+          <button id="bidiSendBtn" (click)="bidiLab.send(labName.name().value())" [disabled]="bidiLab.status() !== 'open'">Send name (bidi)</button>
+          <button id="bidiCompleteBtn" (click)="bidiLab.complete()" [disabled]="bidiLab.status() !== 'open'">Complete bidi stream</button>
+          <button id="bidiCancelBtn" class="stop" (click)="bidiLab.cancel()" [disabled]="bidiLab.status() !== 'open'">Cancel bidi stream</button>
+        </div>
+        <div>Status: <span id="bidiStatus">{{ bidiLab.status() }}</span> &middot; sent: <span id="bidiSent">{{ bidiLab.sent() }}</span> &middot; error: <span id="bidiError">{{ bidiLab.error() }}</span></div>
+        <ol id="bidiResponses">
+          @for (response of bidiLab.responses(); track $index) {
+            <li>{{ response }}</li>
+          }
+        </ol>
+      </div>
+
+      <div class="subsection">
+        <h3>Resumable server stream (resilientStream over SayHelloStream)</h3>
+        <div class="button-group">
+          <button id="resumeStartBtn" class="start" (click)="resumeLab.start()" [disabled]="resumeLab.active()">Start resumable stream</button>
+          <button id="resumeStopBtn" class="stop" (click)="resumeLab.stop()" [disabled]="!resumeLab.active()">Stop resumable stream</button>
+        </div>
+        <div>Last seq: <span id="resumeLastSeq">{{ resumeLab.lastSeq() }}</span> &middot; received: <span id="resumeReceived">{{ resumeLab.received() }}</span></div>
+        <div>Duplicates: <span id="resumeDuplicates">{{ resumeLab.duplicates() }}</span> &middot; gaps: <span id="resumeGaps">{{ resumeLab.gaps() }}</span> &middot; error: <span id="resumeError">{{ resumeLab.error() }}</span></div>
+        <div>Requests (attempt:lastSeen): <span id="resumeRequests">{{ resumeLab.requests().join(' ') }}</span></div>
+      </div>
+    </div>
+
+    <!-- Ticket Lab: single-use tickets on /ws-secure, revocation, AuthFailed -->
+    <div class="section">
+      <h2>Ticket Lab</h2>
+      <p>
+        A separate client on <code>/ws-secure</code>. Its subprotocols callback fetches a
+        single-use ticket per attempt; without a login the ticket endpoint answers 401 and the
+        client goes to <code>auth_failed</code>. Logout revokes the session on the server, which
+        closes the socket with 1008 &mdash; also <code>auth_failed</code>, and not retried.
+      </p>
+      <div class="button-group">
+        <button id="ticketLoginBtn" class="start" (click)="ticketLab.login()">Log in (ticket lab)</button>
+        <button id="ticketLogoutBtn" class="stop" (click)="ticketLab.logout()">Log out (ticket lab)</button>
+        <button id="ticketConnectBtn" class="start" (click)="ticketLab.connect()">Connect (ticket lab)</button>
+        <button id="ticketSayHelloBtn" (click)="ticketLab.sayHello()">Say Hello (ticket lab)</button>
+      </div>
+      <div>Logged in: <span id="ticketLoggedIn">{{ ticketLab.session() !== null }}</span> &middot; logout: <span id="ticketLogoutResult">{{ ticketLab.logoutResult() }}</span></div>
+      <div>State: <span id="ticketStatus">{{ ticketLab.status() }}</span> &middot; last error: <span id="ticketLastError">{{ ticketLab.lastError() }}</span></div>
+      <div>Ticket requests: <span id="ticketRequests">{{ ticketLab.ticketRequests() }}</span> &middot; auth failures: <span id="ticketAuthFailures">{{ ticketLab.authFailures() }}</span></div>
+      <div>RPC result: <span id="ticketRpcResult">{{ ticketLab.rpcResult() }}</span></div>
     </div>
   </div>

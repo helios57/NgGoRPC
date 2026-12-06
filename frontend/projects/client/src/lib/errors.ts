@@ -26,3 +26,23 @@ export class GrpcError extends Error {
     this.name = 'GrpcError';
   }
 }
+
+/**
+ * Thrown (or rejected with) by a `subprotocols` callback when its ticket
+ * endpoint refused the session, e.g. answered 401. The client then stops
+ * reconnecting and enters `ConnectionState.AuthFailed` instead of retrying with
+ * backoff. Any other error from the callback counts as a transient failure.
+ *
+ * `status` is what active calls and queued requests fail with:
+ * `UNAUTHENTICATED` (the default; HTTP 401) or `PERMISSION_DENIED` (HTTP 403).
+ * The message is never logged or exposed by the client.
+ */
+export class AuthenticationError extends Error {
+  constructor(
+    message = 'Authentication failed',
+    public readonly status: GrpcStatus.UNAUTHENTICATED | GrpcStatus.PERMISSION_DENIED = GrpcStatus.UNAUTHENTICATED,
+  ) {
+    super(message);
+    this.name = 'AuthenticationError';
+  }
+}

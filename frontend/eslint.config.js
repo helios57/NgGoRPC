@@ -10,7 +10,7 @@ module.exports = tseslint.config(
   // Everything listed here is a generated artefact already ignored by
   // frontend/.gitignore. Without this block `npx eslint .` — the way anyone
   // lints outside the CLI — reported 5 errors and 3 warnings, ALL of them from
-  // `coverage/client/`: karma-coverage's HTML report embeds the instrumented
+  // `coverage/client/`: the HTML coverage report embeds the instrumented
   // source between `{`/`}` markers, so @angular-eslint/template-parser reads
   // each `*.ts.html` as an Angular template and dies on an "Invalid ICU
   // message"; its bundled `block-navigation.js` / `prettify.js` / `sorter.js`
@@ -45,7 +45,19 @@ module.exports = tseslint.config(
       ...angular.configs.tsRecommended,
     ],
     processor: angular.processInlineTemplates,
+    languageOptions: {
+      // Type information for the signal-aware rules (no-uncalled-signals).
+      parserOptions: { projectService: true, tsconfigRootDir: __dirname },
+    },
     rules: {
+      // Current Angular conventions beyond angular-eslint's recommended set:
+      // signal inputs/queries/models, zoneless-safe cleanup.
+      "@angular-eslint/prefer-signals": "error",
+      "@angular-eslint/prefer-signal-model": "error",
+      "@angular-eslint/prefer-output-readonly": "error",
+      "@angular-eslint/no-uncalled-signals": "error",
+      "@angular-eslint/no-async-lifecycle-method": "error",
+      "@angular-eslint/no-implicit-take-until-destroyed": "error",
       "@angular-eslint/directive-selector": [
         "error",
         { type: "attribute", prefix: "app", style: "camelCase" },
@@ -80,6 +92,13 @@ module.exports = tseslint.config(
       ...angular.configs.templateRecommended,
       ...angular.configs.templateAccessibility,
     ],
-    rules: {},
+    rules: {
+      "@angular-eslint/template/prefer-self-closing-tags": "error",
+      "@angular-eslint/template/prefer-template-literal": "error",
+      "@angular-eslint/template/prefer-at-empty": "error",
+      "@angular-eslint/template/prefer-contextual-for-variables": "error",
+      "@angular-eslint/template/prefer-ngsrc": "error",
+      "@angular-eslint/template/no-duplicate-attributes": "error",
+    },
   }
 );

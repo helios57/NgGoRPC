@@ -4,8 +4,17 @@
   "compileOnSave": false,
   "compilerOptions": {
     "paths": {
-      "@nggorpc/client": [
+      "nggorpc": [
         "./projects/client/src/public-api.ts"
+      ],
+      "nggorpc/signals": [
+        "./projects/client/signals/public-api.ts"
+      ],
+      "nggorpc/ngrx": [
+        "./projects/client/ngrx/public-api.ts"
+      ],
+      "nggorpc/multi-tab": [
+        "./projects/client/multi-tab/public-api.ts"
       ]
     },
     "outDir": "./dist/out-tsc",
@@ -16,12 +25,10 @@
     "noFallthroughCasesInSwitch": true,
     "skipLibCheck": true,
     "isolatedModules": true,
-    "esModuleInterop": true,
     "experimentalDecorators": true,
-    "moduleResolution": "bundler",
     "importHelpers": true,
     "target": "ES2022",
-    "module": "ES2022"
+    "module": "preserve"
   },
   "angularCompilerOptions": {
     "enableI18nLegacyMessageIdFormat": false,
