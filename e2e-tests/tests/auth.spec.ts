@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../fixtures/test';
 
 /**
  * Authentication Propagation E2E Test Suite
@@ -57,7 +57,7 @@ test.describe('Authentication Propagation', () => {
     console.log('[DEBUG_LOG] ✓ RPC call with auth token completed successfully');
     
     // Note: To verify the server received the token, check server logs
-    // The server should log: "[Greeter] Authorization header received: Bearer test-token"
+    // The server should log: "[Greeter] Authorization header received"
     // and "[Greeter] ✓ Valid test token received"
   });
 

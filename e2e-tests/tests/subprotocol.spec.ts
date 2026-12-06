@@ -1,4 +1,4 @@
-import { test, expect, APIRequestContext } from '@playwright/test';
+import { test, expect, APIRequestContext } from '../fixtures/test';
 
 /**
  * WebSocket subprotocol negotiation — end to end.
@@ -96,7 +96,7 @@ test.describe('WebSocket subprotocol negotiation', () => {
     // constant. `(none)` would mean it opened having negotiated nothing,
     // `(not connected)` that it never opened — the three are distinguishable on
     // purpose, which is the whole point of exposing the accessor.
-    await expect(page.locator('#spStatus')).toHaveText('Connected', { timeout: 10000 });
+    await expect(page.locator('#spStatus')).toHaveText('connected', { timeout: 10000 });
     await expect(page.locator('#spNegotiated')).toHaveText('demo.v1', { timeout: 10000 });
     // The RPC that was queued during CONNECTING really ran on this socket AND the
     // handler resolved the offered id against its session table. `[session ok]`
@@ -140,7 +140,7 @@ test.describe('WebSocket subprotocol negotiation', () => {
     // usable socket rather than one without a session. `(not connected)` is the
     // accessor saying so; `(none)` here would mean the socket had opened with
     // nothing negotiated, which is the state this feature exists to prevent.
-    await expect(page.locator('#spStatus')).toHaveText('Reconnecting', { timeout: 10000 });
+    await expect(page.locator('#spStatus')).toHaveText('reconnecting', { timeout: 10000 });
     await expect(page.locator('#spNegotiated')).toHaveText('(not connected)');
     // Nothing ever ran on it: the queued RPC is still queued, never answered.
     await expect(page.locator('#spRpcResult')).toHaveText('-');
@@ -175,12 +175,12 @@ test.describe('WebSocket subprotocol negotiation', () => {
 
   test('a reconnect offers the CURRENT credential, not the one it started with', async ({ page, request }) => {
     await page.click('#spConnectMatchBtn');
-    await expect(page.locator('#spStatus')).toHaveText('Connected', { timeout: 10000 });
+    await expect(page.locator('#spStatus')).toHaveText('connected', { timeout: 10000 });
     await expect(page.locator('#spOfferCount')).toHaveText('1');
     const firstOffer = await page.locator('#spLastOffer').textContent();
 
     await page.click('#spReconnectBtn');
-    await expect(page.locator('#spStatus')).toHaveText('Connected', { timeout: 10000 });
+    await expect(page.locator('#spStatus')).toHaveText('connected', { timeout: 10000 });
     await expect(page.locator('#spOfferCount')).toHaveText('2', { timeout: 10000 });
     expect(await page.locator('#spLastOffer').textContent()).not.toBe(firstOffer);
 
@@ -203,7 +203,7 @@ test.describe('WebSocket subprotocol negotiation', () => {
     // only the RPC answer says the credential bought nothing.
     await page.click('#spConnectUnknownBtn');
 
-    await expect(page.locator('#spStatus')).toHaveText('Connected', { timeout: 10000 });
+    await expect(page.locator('#spStatus')).toHaveText('connected', { timeout: 10000 });
     await expect(page.locator('#spNegotiated')).toHaveText('demo.v1', { timeout: 10000 });
     await expect(page.locator('#spRpcResult')).toHaveText('Hello, Subprotocol! [session unknown]', { timeout: 10000 });
 
@@ -218,7 +218,7 @@ test.describe('WebSocket subprotocol negotiation', () => {
   test('offering nothing is unchanged: no header on the wire, and it connects', async ({ page, request }) => {
     await page.click('#spConnectAnonBtn');
 
-    await expect(page.locator('#spStatus')).toHaveText('Connected', { timeout: 10000 });
+    await expect(page.locator('#spStatus')).toHaveText('connected', { timeout: 10000 });
     // '' — connected with nothing negotiated. This is the value that is FATAL
     // when something was offered, and it must be inert here.
     await expect(page.locator('#spNegotiated')).toHaveText('(none)', { timeout: 10000 });

@@ -1,10 +1,25 @@
 import { defineConfig, devices } from '@playwright/test';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+// Specs take `test` from ./fixtures/test, which records client-library coverage
+// when COVERAGE is set. A spec importing '@playwright/test' directly would run
+// fine but contribute nothing to the report, so refuse to start instead.
+const testDir = './tests';
+const direct = readdirSync(testDir)
+  .filter((f) => f.endsWith('.ts'))
+  .filter((f) => /from ['"]@playwright\/test['"]/.test(readFileSync(join(testDir, f), 'utf8')));
+if (direct.length > 0) {
+  throw new Error(`Import test/expect from '../fixtures/test', not '@playwright/test': ${direct.join(', ')}`);
+}
 
 /**
  * See https://playwright.dev/docs/test-configuration.
  */
 export default defineConfig({
-  testDir: './tests',
+  testDir,
+  globalSetup: './fixtures/global-setup.ts',
+  globalTeardown: './fixtures/global-teardown.ts',
   
   /* Run tests in files in parallel */
   fullyParallel: false,
