@@ -14,7 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
-	pb "github.com/helios57/NgGoRPC/wsgrpc/generated"
+	pb "github.com/helios57/NgGoRPC/wsgrpc/v2/generated"
 )
 
 // TestIdleTimeout verifies that streams idle for longer than the configured timeout are forcibly closed
@@ -1578,13 +1578,8 @@ func TestSendChannelClosed(t *testing.T) {
 		t.Fatal("Timeout waiting for stream")
 	}
 
-	// Close the send channel directly to simulate closed channel scenario
-	wsStream.conn.mu.Lock()
-	if !wsStream.conn.sendClosed {
-		close(wsStream.conn.sendChan)
-		wsStream.conn.sendClosed = true
-	}
-	wsStream.conn.mu.Unlock()
+	// Close the send queue directly to simulate a connection that is gone
+	wsStream.conn.out.close()
 
 	// Try to send a message - should get error
 	resp := &pb.HelloResponse{Message: "test"}
@@ -1730,7 +1725,7 @@ func TestServerInitiatedKeepAliveTimeout(t *testing.T) {
 		msgType, frameData, err := conn.Read(readCtx)
 		if err != nil {
 			// Connection should be closed by server due to PONG timeout
-			if websocket.CloseStatus(err) == websocket.StatusPolicyViolation {
+			if websocket.CloseStatus(err) == websocket.StatusGoingAway {
 				t.Log("Server correctly closed connection due to keepalive timeout")
 			} else {
 				t.Logf("Connection closed with status: %v", err)
@@ -2143,9 +2138,8 @@ func TestStreamInterceptor(t *testing.T) {
 // TestStreamInterceptorReportsRPCKind pins that grpc.StreamServerInfo reports the
 // REAL RPC kind, taken from the registered grpc.StreamDesc.
 //
-// Both fields used to be hard-coded (IsClientStream: false, IsServerStream: true),
-// so every client-streaming and bidirectional method was announced to the
-// interceptor chain as server-streaming. StreamServerInfo is part of the public
+// Hard-coding them would announce every client-streaming and bidirectional
+// method to the interceptor chain with the wrong kind. StreamServerInfo is part of the public
 // interceptor contract: go-grpc-prometheus and the whole ecosystem derive the
 // grpc_type label from exactly these two booleans, and auth/limit interceptors
 // legitimately branch on them. A hard-coded value is therefore not cosmetic — it

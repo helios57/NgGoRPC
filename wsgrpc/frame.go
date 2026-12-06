@@ -14,6 +14,10 @@ const (
 	FlagEOS        = 0x10 // End of Stream - no further frames on this stream
 	FlagPING       = 0x20 // Keep-alive ping frame
 	FlagPONG       = 0x40 // Keep-alive pong response frame
+	// FlagWINDOW_UPDATE grants per-stream flow-control credit: a 4-byte
+	// big-endian increment, in bytes. Only used on connections whose client
+	// sent the stream-0 hello (see flowcontrol.go and PROTOCOL.md section 7).
+	FlagWINDOW_UPDATE = 0x80
 )
 
 // Frame represents a decoded NgGoRPC protocol frame
@@ -73,7 +77,8 @@ func decodeFrame(data []byte, maxPayloadSize uint32) (*Frame, error) {
 	// Enforce maximum payload size per server configuration
 	if length > maxPayloadSize {
 		return nil, fmt.Errorf(
-			"payload too large: %d bytes exceeds maximum of %d bytes",
+			"%w: %d bytes exceeds maximum of %d bytes",
+			errFrameTooLarge,
 			length,
 			maxPayloadSize,
 		)

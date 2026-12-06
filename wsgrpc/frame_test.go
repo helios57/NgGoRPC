@@ -1,6 +1,7 @@
 package wsgrpc
 
 import (
+	"errors"
 	"testing"
 )
 
@@ -28,10 +29,8 @@ func TestOversizePayload(t *testing.T) {
 		t.Fatal("Expected error for oversize payload, got nil")
 	}
 
-	// Verify error message mentions "payload too large"
-	expectedMsg := "payload too large"
-	if err.Error()[:len(expectedMsg)] != expectedMsg {
-		t.Errorf("Expected error to start with '%s', got: %s", expectedMsg, err.Error())
+	if !errors.Is(err, errFrameTooLarge) {
+		t.Errorf("Expected errFrameTooLarge, got: %v", err)
 	}
 
 	t.Logf("Successfully rejected oversize payload with error: %v", err)

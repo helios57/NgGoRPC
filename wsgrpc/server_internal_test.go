@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	pb "github.com/helios57/NgGoRPC/wsgrpc/generated"
+	pb "github.com/helios57/NgGoRPC/wsgrpc/v2/generated"
 )
 
 func TestTruncateForLog(t *testing.T) {
@@ -37,11 +37,12 @@ func TestRecvMsgInvalidType(t *testing.T) {
 		ctx:      context.Background(),
 		conn: &wsConnection{
 			server: &Server{options: ServerOption{EnableLogging: true}},
+			recv:   newRecvBudget(1 << 20),
 		},
 		streamID: 1,
 	}
 
-	stream.recvChan <- []byte("data")
+	bufferForTest(t, stream, []byte("data"))
 
 	// Pass a string instead of proto.Message
 	err := stream.RecvMsg("not a proto message")
@@ -59,12 +60,13 @@ func TestRecvMsgUnmarshalError(t *testing.T) {
 		ctx:      context.Background(),
 		conn: &wsConnection{
 			server: &Server{options: ServerOption{EnableLogging: true}},
+			recv:   newRecvBudget(1 << 20),
 		},
 		streamID: 1,
 	}
 
 	// Inject invalid proto data
-	stream.recvChan <- []byte("invalid proto data")
+	bufferForTest(t, stream, []byte("invalid proto data"))
 
 	// Use a valid proto message to pass type check
 	msg := &pb.HelloRequest{}
@@ -79,40 +81,30 @@ func TestRecvMsgUnmarshalError(t *testing.T) {
 	}
 }
 
-func TestWriterLoop_SendChanClosed(t *testing.T) {
-	// Create a dummy server and connection
+func TestWriterLoop_ExitsWhenConnectionCancelled(t *testing.T) {
 	server := NewServer(ServerOption{EnableLogging: true})
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
-	// We need a real websocket connection or it will panic when calling Write
-	// But we can test the sendChan closed path which returns BEFORE calling Write
-
-	// Create a partially initialized connection
+	// conn is nil: the loop must exit on cancellation without ever writing.
 	conn := &wsConnection{
-		server:   server,
-		ctx:      ctx,
-		cancel:   cancel,
-		sendChan: make(chan []byte),
-		// conn field is nil, but writerLoop shouldn't touch it if sendChan is closed
+		server: server,
+		ctx:    ctx,
+		cancel: cancel,
+		out:    newSendQueue(1 << 20),
 	}
 
-	// Start writerLoop in a goroutine
 	done := make(chan struct{})
 	go func() {
 		conn.writerLoop()
 		close(done)
 	}()
 
-	// Close sendChan
-	close(conn.sendChan)
+	cancel()
 
-	// Wait for writerLoop to exit
 	select {
 	case <-done:
-		// Success
 	case <-time.After(1 * time.Second):
-		t.Fatal("writerLoop did not exit after sendChan closed")
+		t.Fatal("writerLoop did not exit after the connection was cancelled")
 	}
 }
 
@@ -145,11 +137,11 @@ func TestWriterLoop_WriteError(t *testing.T) {
 	connCtx, cancel := context.WithCancel(context.Background())
 
 	c := &wsConnection{
-		conn:     wsConn,
-		server:   server,
-		ctx:      connCtx,
-		cancel:   cancel,
-		sendChan: make(chan []byte, 1),
+		conn:   wsFrameConn{wsConn},
+		server: server,
+		ctx:    connCtx,
+		cancel: cancel,
+		out:    newSendQueue(1 << 20),
 	}
 
 	// Close the underlying connection to force write error
@@ -164,7 +156,9 @@ func TestWriterLoop_WriteError(t *testing.T) {
 	}()
 
 	// Send a frame
-	c.sendChan <- []byte("test")
+	if err := c.send(connCtx, []byte("test")); err != nil {
+		t.Fatalf("send: %v", err)
+	}
 
 	// writerLoop should try to write, fail, and exit
 	select {
@@ -173,4 +167,18 @@ func TestWriterLoop_WriteError(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatal("writerLoop did not exit after write error")
 	}
+}
+
+// bufferForTest puts data in a stream's receive buffer the way the read pump
+// does: charged to the connection's receive budget first.
+func bufferForTest(t *testing.T, s *WebSocketServerStream, data []byte) {
+	t.Helper()
+	w := s.conn.recv.weight(len(data))
+	if err := s.conn.recv.sem.Acquire(context.Background(), w); err != nil {
+		t.Fatal(err)
+	}
+	if !s.holdRecv(w) {
+		t.Fatal("stream already finished")
+	}
+	s.recvChan <- data
 }

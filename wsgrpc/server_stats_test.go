@@ -12,18 +12,15 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
-	pb "github.com/helios57/NgGoRPC/wsgrpc/generated"
+	pb "github.com/helios57/NgGoRPC/wsgrpc/v2/generated"
 )
 
 // EVERY TEST IN THIS FILE SETS EnableLogging: false, AND THAT IS THE POINT.
 //
-// Each event these counters record was, until now, observable only as a debug
-// print behind EnableLogging. That made the debug switch load-bearing for
-// operations: to answer "how often does this happen?" you had to run production
-// with debug logging on, and the volume that produces then destroys the
-// evidence — measured on lernja's dev gateway 2026-08-13, 95.2 % of the
-// gateway's log lines came from behind this flag, ~21.6 MB/h, which collapsed
-// container-log retention to about eight minutes.
+// Each event these counters record is also a debug print behind
+// EnableLogging. If the counters depended on that switch, answering "how often
+// does this happen?" would require running production with debug logging on,
+// and the volume that produces destroys the log retention it relies on.
 //
 // So the property under test is not "the counter counts". It is "the counter
 // counts WITH THE PRINTS OFF". A counter that only moves when EnableLogging is
@@ -103,10 +100,9 @@ func drainUntilTrailersOnStream(t *testing.T, ctx context.Context, conn *websock
 // four distinct outcomes and asserts each lands in its own counter, with the
 // debug prints off throughout.
 //
-// It also asserts the three HEADERS outcomes are DISJOINT. That is not padding:
-// StreamsOpened used to be incremented before the method lookup, so a call to an
-// RPC the server does not serve was counted as an opened stream *and* rejected,
-// and "opened" then meant two different things depending on which branch ran.
+// It also asserts the three HEADERS outcomes are DISJOINT: a call to an RPC the
+// server does not serve must not count as an opened stream *and* a rejection,
+// or "opened" would mean two different things depending on which branch ran.
 func TestStatsCountersRecordEventsWithLoggingDisabled(t *testing.T) {
 	server := NewServer(ServerOption{
 		InsecureSkipVerify: true,
@@ -142,7 +138,7 @@ func TestStatsCountersRecordEventsWithLoggingDisabled(t *testing.T) {
 
 	// (1) RST_STREAM for a stream this server never had. This is the shape a
 	// client produces when it tears its socket down with RPCs still in flight,
-	// which is what makes it the reconnect-churn signal (lernja LERNJ-1218).
+	// which is what makes it the reconnect-churn signal.
 	if err := conn.Write(ctx, websocket.MessageBinary,
 		encodeFrame(99, FlagRST_STREAM, make([]byte, 4))); err != nil {
 		t.Fatalf("Failed to send orphan RST_STREAM: %v", err)
@@ -152,7 +148,7 @@ func TestStatsCountersRecordEventsWithLoggingDisabled(t *testing.T) {
 
 	// (2) HEADERS naming a method that is not registered.
 	if err := conn.Write(ctx, websocket.MessageBinary,
-		encodeFrame(5, FlagHEADERS, []byte("path: /greeter.Greeter/NoSuchMethod\n"))); err != nil {
+		encodeFrame(1, FlagHEADERS, []byte("path: /greeter.Greeter/NoSuchMethod\n"))); err != nil {
 		t.Fatalf("Failed to send unknown-method HEADERS: %v", err)
 	}
 	waitForStat(t, server, "StreamsRejectedUnknownMethod",
@@ -163,7 +159,7 @@ func TestStatsCountersRecordEventsWithLoggingDisabled(t *testing.T) {
 	}
 
 	// (3) A real call, driven to its trailers.
-	const streamID = uint32(1)
+	const streamID = uint32(3)
 	if err := conn.Write(ctx, websocket.MessageBinary,
 		encodeFrame(streamID, FlagHEADERS, []byte("path: /greeter.Greeter/StreamGreet\n"))); err != nil {
 		t.Fatalf("Failed to send HEADERS: %v", err)
@@ -187,14 +183,11 @@ func TestStatsCountersRecordEventsWithLoggingDisabled(t *testing.T) {
 	// stream that just reached its trailers instead of one that never existed —
 	// and RSTStreamOrphaned must NOT move.
 	//
-	// This assertion is the one that was missing, and its absence is why the
-	// counter shipped measuring the wrong thing. Step (1) proves the counter can
-	// go UP; nothing proved it stays DOWN when nothing is wrong. Normal
-	// completion also removes the ID from streamMap, so "absent from streamMap"
-	// conflated a destroyed stream with a finished one, and a browser client's
-	// ordinary post-trailers RST moved it once per COMPLETED RPC. Measured on a
-	// live gateway before the fix: one passing 3.5 s request-response test read
-	// opened=13, completed=13, orphaned=12, with no reconnect anywhere in it.
+	// Step (1) proves the counter can go up; this proves it stays put when
+	// nothing is wrong. Normal completion also removes the ID from streamMap,
+	// so "absent from streamMap" alone cannot tell a destroyed stream from a
+	// finished one, and a browser client's ordinary post-trailers RST would
+	// otherwise count once per completed RPC.
 	if err := conn.Write(ctx, websocket.MessageBinary,
 		encodeFrame(streamID, FlagRST_STREAM, make([]byte, 4))); err != nil {
 		t.Fatalf("Failed to send post-completion RST_STREAM: %v", err)

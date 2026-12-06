@@ -12,7 +12,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
-	pb "github.com/helios57/NgGoRPC/wsgrpc/generated"
+	pb "github.com/helios57/NgGoRPC/wsgrpc/v2/generated"
 )
 
 func TestOfferedSubprotocols(t *testing.T) {
