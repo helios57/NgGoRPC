@@ -18,7 +18,10 @@ import (
 // reads. Every frame must come out whole and every payload byte-identical.
 func TestSlicedDeliveryReassemblesFrames(t *testing.T) {
 	p := newProbe()
-	tg := newTarget(t, wsgrpc.ServerOption{KeepAliveInterval: 200 * time.Millisecond, KeepAliveTimeout: 5 * time.Second}, p)
+	// PINGs every 200 ms, so keep-alive runs over the sliced connection, but
+	// a timeout as long as the test: a PONG queues behind up to ~200 KB of
+	// sliced data, which takes seconds on a slow runner.
+	tg := newTarget(t, wsgrpc.ServerOption{KeepAliveInterval: 200 * time.Millisecond, KeepAliveTimeout: time.Minute}, p)
 	slices := toxiclient.Attributes{"average_size": 7, "size_variation": 6, "delay": 10}
 	tg.toxic("slice_down", "slicer", "downstream", slices)
 	tg.toxic("slice_up", "slicer", "upstream", slices)
