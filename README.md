@@ -19,15 +19,36 @@ It is designed to provide the rich, type-safe developer experience of gRPC witho
 
 ## Core Features
 
--   **Streaming**: unary, server-streaming and client-streaming RPCs. The Go server side speaks all
-    four kinds including bidirectional; the browser client sends a client-stream's messages as one
-    batch (`transport.clientStream(...)`), so interleaving sends with received responses — true
-    bidi from the browser — is not exposed yet.
--   **Multiplexing over a Single Connection**: Run multiple concurrent RPCs over one WebSocket, avoiding connection limits and head-of-line blocking.
+-   **All four RPC kinds**: unary, server streaming, client streaming and bidirectional streaming.
+    Client and bidi calls take an `Observable` of requests, sent one message at a time as they are
+    emitted (`transport.clientStream(...)`, `transport.bidiStream(...)`). See
+    [Streaming API](#streaming-api).
+-   **Multiplexing over a Single Connection**: Run multiple concurrent RPCs over one WebSocket.
+    Per-stream flow-control windows keep one busy or slow stream from delaying the others.
+-   **WebTransport (opt-in)**: Over HTTP/3 where the browser, the network and the server allow
+    it, with automatic, immediate fallback to WebSocket everywhere else. See
+    [WebTransport](#webtransport).
 -   **Zero Dependencies on Proxies**: Simplifies your architecture by allowing your Angular application to connect directly to your Go service.
--   **Optimized for Angular**: Integrates seamlessly with Angular's reactive patterns and uses `NgZone` optimizations to prevent UI performance degradation from high-frequency stream updates.
+-   **Zoneless Angular**: The client never touches `NgZone`. Results are RxJS
+    observables you bind through signals — `toSignal()`, `rxResource()`, or `patchState()` in an
+    `@ngrx/signals` store — and the connection state is itself a signal (`client.connectionState`).
+    See [Zoneless integration](#zoneless-integration).
+-   **Bounded memory under slow clients**: per-stream windows plus per-connection send and receive
+    queues bounded in bytes; `SendMsg` blocks (gRPC-style backpressure) when the client cannot keep
+    up, and `SlowConsumerPolicy` decides whether a stalled stream is reset alone or its connection
+    is dropped. See [Backpressure and slow consumers](#backpressure-and-slow-consumers).
+-   **Hardened handshake**: exact Origin allowlist (CSWSH), single-use WebSocket tickets
+    (`TicketAuthenticator`), and server-side revocation of live sockets with close code `1008`
+    (`CloseConnectionsWhere`). See [Security hardening](#security-hardening) and
+    [SECURITY.md](SECURITY.md).
 -   **Seamless Tooling**: Works with the standard Protobuf toolchain (`protoc`, `ts-proto`, `protoc-gen-go-grpc`). Your `.proto` files are your single source of truth.
--   **Built-in Resilience**: Automatically handles network interruptions with a configurable exponential backoff and retry strategy.
+-   **Built-in Resilience**: Reconnects with a configurable exponential backoff, fails calls fast
+    once reconnecting is pointless (`disconnect()`, a refused credential), and re-issues server
+    streams after a reconnect with `resilientStream()`. See
+    [Connection states and auth failures](#connection-states-and-auth-failures).
+-   **Angular integration**: signal helpers (`nggorpc/signals`), `@ngrx/signals` store features
+    (`nggorpc/ngrx`), one connection shared across browser tabs (`nggorpc/multi-tab`),
+    interceptors, and SSR support. See [Entry points](#entry-points).
 -   **Handshake-time Authentication**: Credentials can be offered as WebSocket subprotocols
     (`config.subprotocols`) instead of per-request headers, keeping them out of URLs, response
     headers and cookies. The client re-evaluates the offer on every attempt and refuses to keep a
@@ -48,25 +69,32 @@ NgGoRPC implements a lightweight binary framing protocol on top of WebSockets. T
 
 ## Project Status
 
-Released and published to npm as [`nggorpc`](https://www.npmjs.com/package/nggorpc). CI runs Go
-unit tests, Angular unit tests behind an 80% line-coverage gate, and a Playwright end-to-end suite
-against the Dockerised demo stack on every push. The design rationale lives in
-[CONCEPT.md](CONCEPT.md); the wire format is specified in [PROTOCOL.md](PROTOCOL.md).
+Published to npm as [`nggorpc`](https://www.npmjs.com/package/nggorpc) and as the Go module
+`github.com/helios57/NgGoRPC/wsgrpc/v2`. On pushes and pull requests to `main` and `develop`, CI
+runs the Go unit tests (race detector), the client unit tests in headless Chromium, a Playwright
+end-to-end suite against the Dockerised demo stack and a network chaos suite, and gates on unit
+and on merged unit + E2E coverage (see [docs/TESTING.md](docs/TESTING.md)). Changes are listed in [CHANGELOG.md](CHANGELOG.md). The design
+rationale lives in [CONCEPT.md](CONCEPT.md) and
+[docs/TRANSPORT-RESEARCH.md](docs/TRANSPORT-RESEARCH.md); the wire format is specified in
+[PROTOCOL.md](PROTOCOL.md).
 
 ## Repository Layout
 
 | Path | What it is |
 |---|---|
 | `proto/` | the `.proto` contracts — the single source of truth for both sides |
-| `wsgrpc/` | the Go server library (published as `github.com/helios57/NgGoRPC/wsgrpc`) |
-| `frontend/projects/client/` | the Angular client library (published to npm as `nggorpc`) |
+| `wsgrpc/` | the Go server library (published as `github.com/helios57/NgGoRPC/wsgrpc/v2`) |
+| `frontend/projects/client/` | the Angular client library (published to npm as `nggorpc`), with the entry points `nggorpc`, `nggorpc/signals`, `nggorpc/ngrx` and `nggorpc/multi-tab` |
 | `frontend/projects/demo-app/` | the demo application the E2E suite drives |
 | `example/server/` | a runnable Go server used by the demo and the E2E suite |
+| `demo-app/` | Dockerfile and nginx config that serve the demo app and proxy `/ws` and `/api/` to the server |
 | `e2e-tests/` | the Playwright suite |
+| `tests/chaos/` | the network chaos suite (Toxiproxy, separate Go module) |
+| `scripts/` | `e2e.sh` (E2E run as in CI) and the Go coverage scripts |
+| `docs/` | testing and coverage guide, transport design notes |
 
-> Inside this repo the client library is imported as `@nggorpc/client`. That is a **tsconfig path
-> alias** (`frontend/tsconfig.json`), not the published name — external consumers install and import
-> `nggorpc`.
+> Inside this repo the demo imports the client as `nggorpc`, resolved by a tsconfig path alias
+> (`frontend/tsconfig.json`) to the library source — the same specifier external consumers use.
 
 ---
 
@@ -75,13 +103,14 @@ against the Dockerised demo stack on every push. The design rationale lives in
 ### Prerequisites
 
 **For the TypeScript client (`frontend/projects/client`):**
-- Node.js 18+ and npm
-- Angular 14+ (peer dependency; this repo builds against Angular 22)
+- Node.js 22.22.3+, 24.15+ or 26+ (Angular 22 support range; CI uses 26) and npm 12 (the
+  workspace's `package.json` uses `allowScripts`)
+- Angular 20+ (peer dependency; this repo builds against Angular 22)
 - Protocol Buffers compiler (`protoc`)
 - `ts-proto` plugin for TypeScript code generation
 
 **For the Go server (`wsgrpc`):**
-- Go 1.26+
+- Go 1.27+
 - Protocol Buffers compiler (`protoc`)
 - `protoc-gen-go` and `protoc-gen-go-grpc` plugins
 
@@ -116,7 +145,7 @@ Or install from a local build artifact (`npm pack` in `frontend/dist/client` pro
 `nggorpc-<version>.tgz`):
 
 ```bash
-npm install ./path/to/nggorpc-1.1.3.tgz
+npm install ./path/to/nggorpc-2.0.0.tgz
 ```
 
 ### Installing the Go Server Library
@@ -124,13 +153,13 @@ npm install ./path/to/nggorpc-1.1.3.tgz
 To use NgGoRPC in your Go backend, add the library to your project:
 
 ```bash
-go get github.com/helios57/NgGoRPC/wsgrpc@latest
+go get github.com/helios57/NgGoRPC/wsgrpc/v2@latest
 ```
 
 Or add it to your `go.mod`:
 
 ```gomod
-require github.com/helios57/NgGoRPC/wsgrpc v1.0.0
+require github.com/helios57/NgGoRPC/wsgrpc/v2 v2.0.0
 ```
 
 Then run:
@@ -138,47 +167,6 @@ Then run:
 ```bash
 go mod download
 ```
-
-### Server Observability
-
-`Server.Stats()` returns a snapshot of monotonic, process-lifetime transport counters. It is safe to
-call concurrently, costs one atomic load per field, and — this is the point — **does not depend on
-`EnableLogging`**.
-
-```go
-s := srv.Stats()
-transportOrphanedRST.Set(float64(s.RSTStreamOrphaned))   // e.g. a Prometheus gauge
-transportUnknownMethod.Set(float64(s.StreamsRejectedUnknownMethod))
-```
-
-| field | what it counts |
-|---|---|
-| `ConnectionsAccepted` | WebSocket upgrades that reached frame handling |
-| `StreamsOpened` | HEADERS frames that resolved to a registered method and got a stream |
-| `StreamsCompleted` | streams that reached their trailers |
-| `StreamsRefused` | streams rejected by `MaxConcurrentStreams` |
-| `StreamsRejectedUnknownMethod` | HEADERS naming a method this server does not serve |
-| `RSTStreamOrphaned` | `RST_STREAM` for a stream this server no longer has |
-
-The three HEADERS outcomes — opened, refused, unknown-method — are **disjoint**, so
-`StreamsOpened + StreamsRefused + StreamsRejectedUnknownMethod` is the number of HEADERS frames the
-server saw. Take differences between two snapshots to get a rate; the counters never reset.
-
-Two of them answer questions nothing else in the library can:
-
--   **`StreamsRejectedUnknownMethod`** is the only record that a client called an RPC this server has
-    no handler for. The server answers `RST_STREAM(REFUSED_STREAM)` and moves on. For a gateway that
-    forwards per method, a non-zero value means an RPC reached the edge with no forwarder behind it.
--   **`RSTStreamOrphaned`** rises when clients tear sockets down with RPCs still in flight — one per
-    destroyed RPC — so it measures *client-side reconnect churn*, not a fault on the server.
-
-**Why these are counters and not just log lines.** Every event above is *also* printed by the
-`EnableLogging` debug prints, which for a while made that flag load-bearing for operations: answering
-"how often does this happen?" meant running production with debug logging on. Measured on a real
-deployment 2026-08-13 over an 8m13s window, 95.2 % of the process's log lines came from behind
-`EnableLogging` — about 21.6 MB/h, which collapsed container-log retention to roughly eight minutes.
-The prints kept on to answer a six-hour question are exactly what made six hours unreadable. Leave
-`EnableLogging` at its default (`false`) in production and scrape `Stats()` instead.
 
 ---
 
@@ -205,7 +193,10 @@ client library itself is contract-agnostic and works with any `ts-proto` output.
 npm run build:lib
 ```
 
-`ng-packagr` compiles the library to `frontend/dist/client`, including type definitions.
+The `@angular/build:library` builder compiles the library (partial compilation, Angular Package
+Format) to `frontend/dist/client`, including type definitions. The entry points are declared in
+`projects/client/package.json` `exports`: `nggorpc` (`src/public-api.ts`), `nggorpc/signals`,
+`nggorpc/ngrx` and `nggorpc/multi-tab` (each `<name>/public-api.ts`).
 
 **3. Package for deployment:**
 
@@ -227,11 +218,12 @@ The `wsgrpc` library provides the Go server implementation for gRPC over WebSock
 **1. Generate Go code from `.proto` files:**
 
 ```bash
-cd wsgrpc
-bash scripts/protoc.sh
+cd wsgrpc/scripts
+bash protoc.sh
 ```
 
-This generates Go code in `generated/` directory, including protobuf message definitions and gRPC service interfaces.
+The script resolves its paths from its own location, so it runs from any directory. It generates Go
+code in `wsgrpc/generated/`, including protobuf message definitions and gRPC service interfaces.
 
 **2. Build the library:**
 
@@ -246,7 +238,7 @@ go build ./...
 Add the dependency to your `go.mod`:
 
 ```gomod
-require github.com/helios57/NgGoRPC/wsgrpc v1.0.0
+require github.com/helios57/NgGoRPC/wsgrpc/v2 v2.0.0
 ```
 
 Then run:
@@ -259,98 +251,76 @@ go mod download
 
 ```bash
 cd example/server
-go build -o server main.go
+go build -o server .
 ```
 
 Or run directly:
 
 ```bash
-go run main.go
+go run .
 ```
 
-The server will start on `localhost:8080`.
+The server listens on `:8080` and shuts down gracefully on SIGTERM or SIGINT. Set both
+`WEBTRANSPORT_ADDR` and `WEBTRANSPORT_URL` to also serve WebTransport.
 
 ---
 
 ## Running Tests
 
-### TypeScript Client Tests
-
-**Unit Tests** (Karma + Jasmine, headless Chrome):
+[docs/TESTING.md](docs/TESTING.md) describes every suite, the coverage reports and the CI gates.
+The short version (start each group from the repository root):
 
 ```bash
+# Go unit tests (race detector)
+cd wsgrpc && go test -race ./...
+
+# Client unit tests: Vitest browser mode in headless Chromium
 cd frontend
-npm test                # single run, headless
-npm run test:watch      # re-run on change, for the dev loop
-npm run test:coverage   # single run + coverage/client/
+npx playwright install chromium   # once per machine
+npm test                          # single run
+npm run test:watch                # re-run on change
+npm run test:coverage             # single run + frontend/coverage/client/
+
+# E2E suite against the Docker Compose stack, as CI runs it (from the repository root)
+scripts/e2e.sh
+
+# Network chaos suite (needs Docker)
+cd tests/chaos && GOWORK=off go test -race -count=1 ./...
 ```
 
-Coverage is a release gate: CI fails the build if total line coverage drops below **80%** (see the
-"Check coverage threshold" step in `.github/workflows/ci.yml`).
-
-The suite covers frame encoding/decoding, client lifecycle including the RST_STREAM sent on
-unsubscribe, reconnection backoff, and the typed transport layer.
-
----
-
-### Go Server Tests
-
-**Unit Tests:**
-
-```bash
-cd wsgrpc
-go test ./...
-```
-
-Run with verbose output:
-
-```bash
-go test -v ./...
-```
-
-Run with coverage, the way CI does (generated code is excluded from the coverage denominator):
-
-```bash
-go test -race -coverprofile=coverage.out -covermode=atomic $(go list ./... | grep -v '/generated')
-go tool cover -func=coverage.out
-```
-
-The suite covers binary frame encoding/decoding against the format in [PROTOCOL.md](PROTOCOL.md),
-client-initiated (odd) stream IDs, metadata extraction from HEADERS frames, and multiplexed
-concurrent stream handling. Run it with `-race`: the server multiplexes streams across goroutines,
-so a data race is the failure mode most likely to survive a non-race run.
+Coverage is gated in CI on the unit tests alone and on unit + E2E merged, per language, by the
+`*_COVERAGE_MIN_*` variables at the top of `.github/workflows/ci.yml`. The gates only ratchet up.
+For coverage data the way CI collects it, use `scripts/coverage/go-unit.sh` and
+`scripts/coverage/go-report.sh` (Go) and `node e2e-tests/scripts/merge-coverage.mjs` (client); see
+[docs/TESTING.md](docs/TESTING.md#merged-reports).
 
 ---
 
 ## End-to-End Testing
 
 E2E tests verify the complete integration between the Angular client and Go server, using
-**Playwright** against the Dockerised demo stack.
-
-**Run the whole thing — build the stack, test, tear it down:**
-
-```bash
-cd e2e-tests
-npm install
-npm run test:e2e
-```
-
-**Or drive the stack yourself:**
+**Playwright** against the Dockerised demo stack (backend on `:8080`, WebTransport on `:8443/udp`,
+demo frontend on `:8352`).
 
 ```bash
-docker compose up -d --build     # backend on :8080, demo frontend on :8352
-cd e2e-tests && npx playwright test
-docker compose down
+scripts/e2e.sh                     # build the images, run the whole suite, collect coverage
+scripts/e2e.sh tests/auth.spec.ts  # arguments go to `playwright test`
 ```
 
-`BASE_URL` defaults to the compose frontend; override it to point the suite elsewhere.
+The script runs Playwright inside the official `mcr.microsoft.com/playwright` image, so no local
+browser is needed. To run Playwright on the host instead, see
+[e2e-tests/README.md](e2e-tests/README.md). `BASE_URL` defaults to the compose frontend; override it
+to point the suite elsewhere.
 
-**Covered scenarios**: unary calls, server streaming, concurrent multiplexed streams, client
-cancellation via unsubscribe (asserting the server sees RST_STREAM), automatic reconnection after a
-network interruption, large metadata, large payloads against the frame-size limit, and resource
-exhaustion.
+**Covered scenarios**: unary calls, server streaming, incremental client and bidi streaming,
+concurrent multiplexed streams, client cancellation via unsubscribe (asserting the server sees
+`RST_STREAM`), automatic reconnection after a network interruption, resilient streams across a
+backend crash and a graceful restart, large metadata, large payloads against the frame-size limit,
+resource exhaustion, per-call auth tokens, subprotocol authentication, ticket authentication with
+revocation and `auth_failed`, and WebTransport (learned over WebSocket and used on the next page
+load, plus the fallback when its endpoint is unreachable).
 
-> The network-resilience specs simulate outages by shelling out to `docker stop/start
+> The network-resilience specs simulate outages by shelling out to `docker stop/start/kill
 > nggorpc-backend`. The Playwright runner therefore has to sit **outside** the compose network with
 > access to the Docker socket — which is why E2E is not itself a compose service.
 
@@ -364,7 +334,7 @@ exhaustion.
 
 ```bash
 cd example/server
-CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o server main.go
+CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o server .
 ```
 
 **2. Docker deployment (recommended):**
@@ -382,6 +352,14 @@ docker run -p 8080:8080 nggorpc-server
 
 For production, use `wss://` (WebSocket Secure). Configure your server with TLS certificates or use a reverse proxy like Nginx or Caddy.
 
+**4. Graceful shutdown:**
+
+Call `srv.Shutdown(ctx)` on SIGTERM. It refuses new connections with HTTP 503, resets running
+streams with `RST_STREAM UNAVAILABLE` and refuses new ones the same way (clients fail those calls
+with `UNAVAILABLE`, and resilient streams resume after the reconnect), closes every connection with `1001` and is bounded by `ctx`.
+Shut down your own `http.Server` as well. See [wsgrpc/README.md](wsgrpc/README.md#shutdown) and
+`example/server/main.go`.
+
 ---
 
 ### Deploying the Angular Client
@@ -395,7 +373,7 @@ npm i nggorpc
 Or from a local build:
 
 ```bash
-npm install ../path/to/NgGoRPC/frontend/dist/client/nggorpc-1.1.3.tgz
+npm install ../path/to/NgGoRPC/frontend/dist/client/nggorpc-2.0.0.tgz
 ```
 
 **2. Configure the client:**
@@ -405,7 +383,7 @@ The idiomatic way is the provider — it registers a single client for the appli
 ```typescript
 import { provideNgGoRpc } from 'nggorpc';
 
-bootstrapApplication(AppComponent, {
+bootstrapApplication(App, {
   providers: [
     provideNgGoRpc({
       pingInterval: 30000,        // 30s keep-alive
@@ -418,20 +396,151 @@ bootstrapApplication(AppComponent, {
 ```
 
 Constructing one by hand works too. Note that the URL is **not** a constructor argument — the
-constructor takes the `NgZone` used to keep high-frequency stream events out of change detection,
-and the connection is opened separately so that reconnection can be enabled per call site:
+constructor takes only the config, and the connection is opened separately so that reconnection
+can be enabled per call site:
 
 ```typescript
 import { NgGoRpcClient, NgGoRpcConfig, WebSocketRpcTransport } from 'nggorpc';
 
 const config: NgGoRpcConfig = { pingInterval: 30000 };
-const client = new NgGoRpcClient(inject(NgZone), config);
+const client = new NgGoRpcClient(config);
 client.connect('wss://your-server.com/ws', true); // true = auto-reconnect
 
 const transport = new WebSocketRpcTransport(client);
 ```
 
+#### Zoneless integration
+
+The client has no `NgZone` code path: it is written for zoneless Angular (the default since
+Angular 21). Nothing it emits schedules change detection by itself, so every stream
+has to reach the template through a signal. Pick by shape:
+
+```typescript
+// One value (unary): toSignal, or rxResource when it depends on other signals.
+readonly greeting = toSignal(this.transport.request(Greeter, Greeter.methods.sayHello, { name: 'Ada' }));
+
+readonly profile = rxResource({
+  params: () => ({ id: this.userId() }),
+  stream: ({ params }) => this.transport.request(Users, Users.methods.get, params),
+});
+
+// A server stream feeding shared state: rxMethod + patchState in an @ngrx/signals store.
+export const TicksStore = signalStore(
+  withState({ last: undefined as Tick | undefined, count: 0 }),
+  withMethods((store, transport = inject(GreeterTransport)) => ({
+    follow: rxMethod<void>(pipe(
+      switchMap(() => transport.request(Greeter, Greeter.methods.infiniteTicker, {})),
+      tap((tick) => patchState(store, (s) => ({ last: tick, count: s.count + 1 }))),
+    )),
+  })),
+);
+
+// Connection state for a banner:
+readonly online = computed(() => this.client.connectionState() === ConnectionState.Connected);
+```
+
+`connectionState$` (observable) and `connectionState` (signal) always agree. `closeEvents$`
+reports every close with its code. `injectConnection()` from `nggorpc/signals` wraps these signals
+for templates (see [Entry points](#entry-points)).
+
+#### Connection states and auth failures
+
+`connectionState` is one of:
+
+| `ConnectionState` | value | meaning |
+|---|---|---|
+| `Connecting` | `'connecting'` | the first attempt after `connect()`, including a ticket fetch in `subprotocols` |
+| `Connected` | `'connected'` | the socket is open; calls are sent at once |
+| `Reconnecting` | `'reconnecting'` | the connection was lost (or `reconnect()` was called); calls are queued until it opens |
+| `Disconnected` | `'disconnected'` | before the first `connect()` (calls are queued), or after `disconnect()` or a loss with reconnection off (calls fail at once with `UNAVAILABLE`) |
+| `AuthFailed` | `'auth_failed'` | the credential was refused; nothing is retried until `connect()` or `reconnect()` |
+
+`reconnectAttempt` (signal) counts failed attempts since the last open connection, and `lastError`
+(signal) holds the last `ConnectionError` (`{ kind, code, reason, status?, timestamp }`, never a
+credential).
+
+The client enters `AuthFailed` in two ways:
+
+-   **A close code in `nonRetryableCloseCodes`** (default `[1008, 4401]`: a revoked session, a
+    WebTransport credential refused). Running and queued calls fail with `UNAUTHENTICATED`
+    (`PERMISSION_DENIED` for `4403`, if you add it).
+-   **The `subprotocols` callback throws (or rejects with) an `AuthenticationError`.** This is the
+    only way to detect a rejected login at handshake time: a browser never shows the page the HTTP
+    status of a refused WebSocket handshake, so a `401` on the upgrade arrives as close code `1006`,
+    indistinguishable from an unreachable server, and is retried with backoff. Fetch the ticket in
+    the callback and translate the ticket endpoint's `401` into `AuthenticationError`.
+
+Then `authFailure$` emits and `onAuthFailure` is called — route to the login page there, and call
+`connect()` or `reconnect()` after a fresh login:
+
+```typescript
+provideNgGoRpc({
+  subprotocols: async () => {
+    const res = await fetch('/api/ws-ticket', { method: 'POST', credentials: 'include' });
+    if (res.status === 401) throw new AuthenticationError();   // -> AuthFailed, no retry
+    if (!res.ok) throw new Error('ticket endpoint unavailable'); // retried with backoff
+    return ['nggorpc.v1', `nggorpc.ticket.${(await res.json()).ticket}`];
+  },
+});
+
+// e.g. in the root component:
+inject(NG_GO_RPC_CLIENT).authFailure$
+  .pipe(takeUntilDestroyed())
+  .subscribe(() => router.navigate(['/login']));
+```
+
+Calls made after `disconnect()`, or in `AuthFailed`, fail at once instead of waiting for a
+connection that is not coming. Details: [client README](frontend/projects/client/README.md#connection-management).
+
+#### Streaming API
+
+Every call is cold: nothing is sent until the Observable is subscribed, each subscription is its
+own call, and unsubscribing cancels it on the server (`RST_STREAM CANCEL`).
+
+| Method kind | Typed call (`WebSocketRpcTransport`) |
+|---|---|
+| unary, server streaming | `transport.request(Service, Service.methods.x, request)` |
+| client streaming | `transport.clientStream(Service, Service.methods.x, requestsArrayOrObservable)` |
+| bidirectional | `transport.bidiStream(Service, Service.methods.x, requests$)` |
+| server streaming, resumed after reconnects | `transport.resilientStream(Service, Service.methods.x, ({ attempt }) => request)` |
+
+With an `Observable` of requests each emission is one `DATA` frame, paced by per-stream flow
+control, and completion half-closes the call (a bare `EOS` frame, so a stream with zero messages
+works too). The untyped equivalents on `RpcClient` are `request`, `requestClientStream`,
+`requestStream` and `resilientStream`.
+
+**Resilient streams.** `resilientStream()` re-issues a server stream when it fails with
+`UNAVAILABLE` (the connection was lost, or the server shut down) while the client is connecting,
+connected or reconnecting. The request comes from a factory each time, so it can carry the last sequence number the
+app has seen and the server can resume from there. It stops after `disconnect()`, in `AuthFailed`,
+or on any other status. `createResilientStream()` does the same for any `RpcClient`.
+
+**Interceptors** (`NgGoRpcConfig.interceptors`) wrap every call, including each re-issue of a
+resilient stream, and may change its metadata or requests. `debugInterceptor()` logs calls with
+metadata keys, status, timing and sizes (never values or payloads) and is a pass-through in
+production builds.
+
+See the [client README](frontend/projects/client/README.md#3-making-requests) for the wire-level
+details, examples and options.
+
+#### Entry points
+
+| Import | What it adds |
+|---|---|
+| `nggorpc` | `NgGoRpcClient`, `provideNgGoRpc()`, `WebSocketRpcTransport`, interceptors, errors |
+| `nggorpc/signals` | `injectConnection()` (connection state as signals) and `rpcSignal()` (a call as `value`/`status`/`error` signals) |
+| `nggorpc/ngrx` | `withRpcConnection()` and `withRpcStream()` features for `@ngrx/signals` stores (optional peer dependency) |
+| `nggorpc/multi-tab` | `provideNgGoRpcMultiTab()`: one connection per origin shared by all tabs (Web Locks leader election, `BroadcastChannel` proxy) |
+
+`provideNgGoRpc()` and `provideNgGoRpcMultiTab()` both register `NG_GO_RPC_CLIENT`, typed as
+`NgGoRpcClientApi`. In a server render (`PLATFORM_ID` is `'server'`) the provided client never
+connects and calls fail with `UNAVAILABLE`. Each entry point is documented in the
+[client README](frontend/projects/client/README.md).
+
 #### Subprotocol authentication
+
+> **Production recommendation:** offer a *single-use, seconds-lived ticket*, not a session id or
+> token — see [Security hardening](#security-hardening). The mechanics below are the same either way.
 
 `setAuthToken()` puts the credential in every request's `HEADERS` frame. When the credential must
 instead be presented **at handshake time** — the bearer-token-over-WebSocket pattern, where the
@@ -457,9 +566,9 @@ Four properties are worth knowing:
 -   **Returning `null` (or `[]`, or omitting the option) offers nothing**, and the connection is
     then identical to one made by a client that never knew about this option.
 -   **A server that selects none of the offered subprotocols never yields a socket at all.** The
-    host refuses the handshake itself, as WHATWG Fetch requires — measured 2026-09-05 against this
-    repo's demo server: Chromium 152 reports *"Error during WebSocket handshake: Sent non-empty
-    'Sec-WebSocket-Protocol' header but no response was received"*, `ws` 8.21.3 reports *"Server
+    host refuses the handshake itself, as WHATWG Fetch requires — against this repo's demo server
+    Chromium reports *"Error during WebSocket handshake: Sent non-empty
+    'Sec-WebSocket-Protocol' header but no response was received"*, `ws` reports *"Server
     sent no subprotocol"*. So the dangerous state this pattern invites — a socket that looks
     connected but carries no session — is not reachable from a conforming host. What you get
     instead is a connection that never establishes, and NgGoRPC treats it like any other failed
@@ -473,9 +582,15 @@ Four properties are worth knowing:
     subprotocol will not fall back to an anonymous connection — it will fail to connect at all,
     and requests issued in the meantime stay queued rather than erroring.
 
+-   **The callback may return a Promise** (fetch a fresh ticket per attempt). If it throws or
+    rejects, the attempt is retried with backoff — a ticket fetch fails transiently whenever the
+    device is offline. Throw an `AuthenticationError` instead when the ticket endpoint refused the
+    session: the client then enters `AuthFailed` and stops (see
+    [Connection states and auth failures](#connection-states-and-auth-failures)).
+
 -   NgGoRPC additionally checks, in `onopen`, that the server's selection is one of the values it
     offered, and fails the connection permanently (state `Disconnected`, queued requests
-    `UNAVAILABLE`, close code `4001`, no reconnect) if it is not. In a conforming host that check
+    `UNAVAILABLE`, close code `4001`, `lastError.kind` `'negotiation'`, no reconnect) if it is not. In a conforming host that check
     can never fire — it is defence in depth for a runtime that does not implement the Fetch rule,
     where the alternative would be handing you an unauthenticated socket in silence.
 
@@ -501,12 +616,235 @@ Deploy the `dist/` directory to your web server, CDN, or hosting platform (e.g.,
 
 ---
 
+## Security hardening
+
+[SECURITY.md](SECURITY.md) has the threat model, the deployment checklist for every server and
+client option, the close codes and what to monitor. This section is the recommended production
+setup as code (a runnable version is in `example/server/main.go`, `registerTicketDemo`):
+
+```go
+tickets := wsgrpc.NewMemoryTicketStore() // multi-instance: implement TicketStore on Redis (SET NX EX / GETDEL)
+srv := wsgrpc.NewServer(wsgrpc.ServerOption{
+    AllowedOrigins: []string{"https://app.example.ch"},             // exact, CSWSH defence
+    Subprotocols:   []string{"nggorpc.v1"},                         // the constant the server selects
+    Authenticate:   wsgrpc.TicketAuthenticator(tickets, "nggorpc.ticket."),
+})
+
+// Behind your normal HTTP session auth (cookie + CSRF, or Authorization header):
+mux.Handle("POST /api/ws-ticket", requireSession(func(w http.ResponseWriter, r *http.Request) {
+    sess := sessionFrom(r)
+    t, _ := tickets.Issue(r.Context(), wsgrpc.TicketClaims{
+        Subject: sess.UserID, SessionID: sess.ID, Tenant: sess.SchoolID, Roles: sess.Roles,
+    }, 30*time.Second)
+    writeJSON(w, map[string]string{"ticket": t})
+}))
+
+// On logout / role change / tenant suspension: discard the session's
+// outstanding tickets, then close its live connections.
+tickets.RevokeWhere(func(c wsgrpc.TicketClaims) bool { return c.SessionID == sess.ID })
+srv.CloseConnectionsWhere(func(ci wsgrpc.ConnectionInfo) bool {
+    c, ok := ci.Principal.(*wsgrpc.TicketClaims)
+    return ok && c.SessionID == sess.ID
+}, websocket.StatusPolicyViolation, "session revoked")
+
+// In handlers: the principal is bound to the connection.
+claims, _ := wsgrpc.PrincipalFromContext(ctx)
+```
+
+```typescript
+provideNgGoRpc({
+  subprotocols: async () => {
+    try {
+      const { ticket } = await firstValueFrom(http.post<{ ticket: string }>('/api/ws-ticket', {}));
+      return ['nggorpc.v1', `nggorpc.ticket.${ticket}`];
+    } catch (err) {
+      if (err instanceof HttpErrorResponse && err.status === 401) {
+        throw new AuthenticationError('ticket endpoint refused the session'); // -> auth_failed
+      }
+      throw err; // offline, 5xx: retried with backoff
+    }
+  },
+});
+```
+
+Why each piece exists:
+
+-   **Tickets, not tokens, in the handshake.** `Sec-WebSocket-Protocol` (like the URL) is logged by
+    reverse proxies and load balancers. A ticket is 256 random bits, valid for 30 s by default
+    (`DefaultTicketTTL`; `MaxTicketTTL` caps it at 2 min), redeemed atomically exactly once, and bound to session and
+    tenant at issue time — a logged copy is worthless. Long-lived credentials only ever travel on
+    the authenticated HTTP request that mints the ticket.
+-   **Exact Origin allowlist.** Browsers do not apply the same-origin policy to WebSockets, so
+    without it any site the user visits can open a socket with the user's cookies (Cross-Site
+    WebSocket Hijacking). `AllowedOrigins` is an exact `scheme://host[:port]` list — no globs, no
+    same-host shortcut — checked before the upgrade (403). Requests without an `Origin` header are
+    non-browser clients and are let through to authentication.
+-   **Revocation.** RFC 6455 authenticates once, at the handshake. `CloseConnectionsWhere` is the
+    re-check: it closes matching sockets with `1008`, cancels their in-flight RPCs, and the client
+    enters `auth_failed` instead of reconnecting; it comes back only with a fresh ticket after a
+    new login.
+-   **Per-RPC metadata stays available** (`setAuthToken`, `metadata`) for authorisation that must be
+    evaluated per call. HEADERS values containing CR/LF and the reserved key `path` are refused on
+    the client, and the server refuses a HEADERS block with more than one `path`.
+
+Watch `Stats().ConnectionsRejected` (Origin refusals), `Stats().AuthRejected` (authentication
+refusals) and `Stats().ConnectionsClosedByServer` (revocations) in your metrics.
+
+## Backpressure and slow consumers
+
+| Option | Default | Effect |
+|---|---|---|
+| `MaxSendQueueBytes` | 8 MiB | Per-connection outbound bytes. When full, `SendMsg` blocks until the writer drains — the same contract as grpc-go over HTTP/2. |
+| `MaxRecvQueueBytes` | 8 MiB | Per-connection inbound bytes not yet read by handlers. When full, the server stops reading the socket (TCP backpressure). |
+| `WriteTimeout` | 30 s | One frame must reach the transport in this time, or the connection is dropped (under either policy below), counted in `Stats().SlowConsumerDisconnects`. No close frame gets past the stalled write, so a browser observes `1006`. |
+| `SlowConsumerPolicy` | `SlowConsumerCloseConnection` | What happens to one stream whose client does not keep up (no flow-control credit, or a full send queue). `SlowConsumerCloseConnection`: the stream waits as long as the connection lives. `SlowConsumerResetStream`: each outbound frame gets `WriteTimeout` to be queued; a stream that misses it while the connection is still writing is reset alone with `RST_STREAM RESOURCE_EXHAUSTED` (its `SendMsg` returns `codes.ResourceExhausted`, counted in `Stats().StreamsDroppedSlowConsumer`), and the other streams continue. |
+| `EnableCompression` | `false` | Negotiates WebSocket `permessage-deflate` (without context takeover) with clients that offer it. Leave it off unless you have measured a gain: it costs CPU and pooled memory per message, and compressing secrets next to attacker-influenced data leaks them through sizes (CRIME/BREACH). `MaxPayloadSize` applies to the decompressed message. |
+| `KeepAliveInterval` / `KeepAliveTimeout` | 30 s / 10 s | Server PING interval and how long to wait for the PONG before closing with `1001`. A negative `KeepAliveInterval` disables server PINGs; client PINGs are always answered. |
+
+So worst-case transport memory per connection is roughly `MaxSendQueueBytes + MaxRecvQueueBytes`
+plus one frame each way, independent of how fast events are produced. The details of each option
+are in [wsgrpc/README.md](wsgrpc/README.md#slow-consumers) and
+[PROTOCOL.md §7.3](PROTOCOL.md#73-connection-level-bounds).
+
+What the transport cannot do for you is decide **what to drop**. A handler that fans out events
+(e.g. a push after an allocation run) must not block its publisher on one slow subscriber:
+
+```go
+// One bounded queue per subscriber; the publisher never blocks.
+sub := make(chan *pb.Event, 64)
+hub.Subscribe(sub); defer hub.Unsubscribe(sub)
+for {
+    select {
+    case ev, ok := <-sub:
+        if !ok { // the hub closed it: this subscriber fell too far behind
+            return status.Error(codes.ResourceExhausted, "slow consumer, resubscribe")
+        }
+        if err := stream.SendMsg(ev); err != nil { return err } // blocks = backpressure
+    case <-stream.Context().Done():
+        return stream.Context().Err()
+    }
+}
+// hub.Publish: select { case sub <- ev: default: close(sub); remove(sub) }
+```
+
+Coalescing (send only the latest state per key) is usually better than disconnecting for
+state-like data; disconnect-and-resubscribe is right for event logs.
+
+### Per-stream flow control
+
+Within those connection budgets each stream has its own credit window in each direction
+([PROTOCOL.md §7](PROTOCOL.md)), negotiated when the connection opens:
+
+| Option | Default | Effect |
+|---|---|---|
+| `StreamWindowBytes` (server) | 64 KiB | How far a client may run ahead of a handler reading its stream. Messages within the window are buffered without stopping the read loop, so a handler that reads slowly delays only its own stream. Capped at `MaxRecvQueueBytes / MaxConcurrentStreams`, so all windows together fit the receive budget; raise both for faster uploads. Negative disables. |
+| `streamWindowSize` (client) | 256 KiB | How far the server may run ahead on one stream before that handler's `SendMsg` waits for the client to grant more. A firehose then cannot fill the shared send queue in front of other calls. `0` disables. |
+
+A message larger than the window is still sent, alone, once the whole window is free. Peers
+without per-stream windows (protocol 1.0 and 1.1) don't negotiate them and use the connection-level
+bounds above. See [docs/TRANSPORT-RESEARCH.md](docs/TRANSPORT-RESEARCH.md) for
+the design.
+
+## Server Observability
+
+`Server.Stats()` returns a `ServerStats` snapshot of process-lifetime transport counters plus two
+gauges. It is safe to call concurrently, costs one atomic load per field, and **does not depend on
+`EnableLogging`**.
+
+```go
+s := srv.Stats()
+activeStreams.Set(float64(s.ActiveStreams))              // e.g. Prometheus gauges
+transportOrphanedRST.Set(float64(s.RSTStreamOrphaned))
+transportUnknownMethod.Set(float64(s.StreamsRejectedUnknownMethod))
+```
+
+| field | what it counts |
+|---|---|
+| `ActiveConnections` (gauge) | connections currently registered |
+| `ActiveStreams` (gauge) | RPC handlers currently running |
+| `ConnectionsAccepted` | connections that reached frame handling (WebSocket, WebTransport, `ServeConn`) |
+| `ConnectionsRejected` | connection requests refused by the Origin policy (HTTP 403) |
+| `AuthRejected` | connection requests that passed the Origin check and were refused by `Authenticate` |
+| `ConnectionsClosedByServer` | connections closed through `CloseConnectionsWhere` |
+| `StreamsOpened` | HEADERS frames that reached a registered method and got a stream |
+| `StreamsCompleted` | streams whose handler returned and whose trailers were queued (reset streams are not counted) |
+| `StreamsRefused` | streams rejected by `MaxConcurrentStreams`, or during `Shutdown` |
+| `StreamsRejectedUnknownMethod` | HEADERS naming a method this server does not serve |
+| `StreamsRejectedProtocolError` | HEADERS refused with `PROTOCOL_ERROR`: an even or non-increasing stream ID, or more than one `path` |
+| `FramesRejectedTooLarge` | frames over `MaxPayloadSize` or HEADERS over 16 KiB, whether they reset their stream or closed the connection with `1009` |
+| `SlowConsumerDisconnects` | connections dropped because a transport write exceeded `WriteTimeout` |
+| `StreamsDroppedSlowConsumer` | streams reset with `RESOURCE_EXHAUSTED` under `SlowConsumerResetStream` |
+| `RSTStreamOrphaned` | `RST_STREAM` for a stream this server never completed and no longer has |
+| `RSTStreamAfterCompletion` | `RST_STREAM` for a stream that already completed (benign client cleanup) |
+
+The HEADERS outcomes on streams other than `0` are **disjoint**: `StreamsOpened + StreamsRefused +
+StreamsRejectedUnknownMethod + StreamsRejectedProtocolError` plus the oversized HEADERS counted in
+`FramesRejectedTooLarge` is the number of such HEADERS frames the server saw. Likewise
+`ConnectionsRejected` and `AuthRejected` never count the same request. Take differences between two
+snapshots to get a rate; the counters never reset.
+
+Two of them answer questions nothing else in the library can:
+
+-   **`StreamsRejectedUnknownMethod`** is the only record that a client called an RPC this server has
+    no handler for. The server answers `RST_STREAM(REFUSED_STREAM)` and moves on. For a gateway that
+    forwards per method, a non-zero value means an RPC reached the edge with no forwarder behind it.
+-   **`RSTStreamOrphaned`** rises when clients tear sockets down with RPCs still in flight — one per
+    destroyed RPC — so it measures *client-side reconnect churn*, not a fault on the server.
+
+**Counters, not log lines.** Every event above is also printed when `EnableLogging` is on, but those
+debug prints are verbose enough to drown a production log. Leave `EnableLogging` at its default
+(`false`) in production and scrape `Stats()` instead. [SECURITY.md](SECURITY.md#monitoring) lists
+which counters to alert on.
+
+## WebTransport
+
+WebTransport (HTTP/3 over QUIC) survives Wi-Fi roaming and packet loss better than a TCP
+WebSocket. NgGoRPC uses it only where everything on the path supports it and keeps the WebSocket
+as the always-working fallback.
+
+**Server.** Run the WebTransport listener next to the WebSocket handler and advertise it:
+
+```go
+cert, hash, _ := webtransport.SelfSignedCertificate([]string{"rpc.example.ch"}, 13*24*time.Hour) // or a CA certificate (then no hash)
+srv := wsgrpc.NewServer(wsgrpc.ServerOption{
+    AllowedOrigins:       []string{"https://app.example.ch"},
+    WebTransportURL:      "https://rpc.example.ch:443/wt",
+    WebTransportCertHash: hash, // omit for a CA-issued certificate
+})
+wt := webtransport.NewServer(srv, ":443", "/wt", &tls.Config{Certificates: []tls.Certificate{cert}})
+go wt.ListenAndServe() // UDP
+```
+
+The WebTransport endpoint applies the same `AllowedOrigins`, `Authenticate` (tickets) and
+subprotocol selection as the WebSocket one; the ticket travels inside the encrypted session, not
+in the URL. The runnable version is `example/server/webtransport.go` (`WEBTRANSPORT_ADDR`,
+`WEBTRANSPORT_URL`).
+
+**Client.** Opt in:
+
+```typescript
+provideNgGoRpc({ webTransport: true });
+// client.transport()             → 'websocket' | 'webtransport' | null
+// client.webTransportFallback$   → each failed attempt { url, code } — count these per network
+```
+
+The first connection always uses the WebSocket and learns the endpoint from the server; later
+connections try WebTransport first. If the session does not open within 2 s or fails before
+opening, the client connects over WebSocket immediately and skips WebTransport for an hour.
+Browsers without WebTransport (iPadOS below 26.4) never try it.
+
+**Network path.** UDP must reach the Go process end to end: no load balancer, or a layer-4 UDP
+pass-through one. HTTP reverse proxies such as nginx do not carry QUIC; there the WebSocket keeps
+running through the proxy and WebTransport falls back. A self-signed certificate must be ECDSA and
+valid for less than 14 days (`SelfSignedCertificate` does both) — restart or rotate before it
+expires. Roll it out per school and watch `webTransportFallback$` before enabling it widely.
+
 ## Development Workflow
 
 **Typical development cycle:**
 
 1. **Define your API**: Edit `.proto` files in the `proto/` directory
-2. **Generate code**: Run `npm run proto:generate` in `frontend/` and `bash wsgrpc/scripts/protoc.sh` from the repo root
+2. **Generate code**: Run `npm run proto:generate` in `frontend/` and `bash protoc.sh` in `wsgrpc/scripts/`
 3. **Implement handlers**: Write gRPC service implementations in Go
 4. **Build**: Compile both libraries
 5. **Test**: Run unit tests and E2E tests
@@ -516,82 +854,60 @@ Deploy the `dist/` directory to your web server, CDN, or hosting platform (e.g.,
 
 ## Troubleshooting
 
-### CORS Issues
+### Origin refused (HTTP 403)
 
-If you encounter CORS errors when connecting from your Angular app to the Go server, ensure your server is configured to allow WebSocket connections from your frontend origin.
+WebSockets are not subject to CORS, so CORS headers neither help nor hurt. What refuses a
+cross-origin connection is the server's Origin check: an `Origin` that is not in
+`AllowedOrigins` is answered with HTTP 403 before the upgrade, and counted in
+`Stats().ConnectionsRejected`.
 
-**Common symptoms:**
-- `Access to WebSocket at 'ws://...' from origin '...' has been blocked by CORS policy`
-- Connection fails immediately without establishing WebSocket
+**Symptoms:** the connection never opens and the browser reports close code `1006` (it does not
+show the page the 403); the server logs `Refused connection from …`.
 
-**Solution:**
+**Solution:** list every frontend origin exactly, as `scheme://host[:port]`:
 
-In your Go server, configure CORS headers properly. The `wsgrpc` library doesn't handle HTTP upgrade requests automatically—you need to set up appropriate middleware:
-
-```text
-// Add CORS middleware before upgrading to WebSocket (Go snippet)
-func corsMiddleware(next http.Handler) http.Handler {
-    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        origin := r.Header.Get("Origin")
-        if origin != "" {
-            w.Header().Set("Access-Control-Allow-Origin", origin)
-            w.Header().Set("Access-Control-Allow-Credentials", "true")
-            w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-        }
-        
-        if r.Method == "OPTIONS" {
-            w.WriteHeader(http.StatusOK)
-            return
-        }
-        
-        next.ServeHTTP(w, r)
-    })
-}
-
-// Apply to your WebSocket endpoint
-http.Handle("/rpc", corsMiddleware(wsgrpcHandler))
+```go
+srv := wsgrpc.NewServer(wsgrpc.ServerOption{
+    AllowedOrigins: []string{"https://app.example.ch", "http://localhost:4200"},
+})
 ```
 
-For development, you can allow all origins with `Access-Control-Allow-Origin: *`, but in production, restrict this to your specific frontend domain.
+Without `AllowedOrigins` only same-host origins pass. `InsecureSkipVerify: true` disables the check
+and is for development only.
 
 ### WebSocket Closure Codes
 
-NgGoRPC uses standard WebSocket closure codes. Understanding these codes helps diagnose connection issues:
+The close codes NgGoRPC sends and observes, and how the client reacts to each, are listed in
+[SECURITY.md](SECURITY.md#close-codes) (WebSocket and WebTransport codes in
+[PROTOCOL.md §8](PROTOCOL.md#8-transports)). The ones you are most likely to see:
 
-| Code | Name | Description | Typical Cause |
-|------|------|-------------|---------------|
-| `1000` | Normal Closure | Clean disconnection | Client called `close()` or server shut down gracefully |
-| `1001` | Going Away | Endpoint is going away | Browser tab closed or server restarting |
-| `1002` | Protocol Error | WebSocket protocol violation | Malformed frame or invalid upgrade handshake |
-| `1003` | Unsupported Data | Received incompatible data type | Server/client version mismatch |
-| `1006` | Abnormal Closure | Connection lost without close frame | Network interruption, firewall, or timeout |
-| `1008` | Policy Violation | Message violates policy | Frame size exceeds `maxFrameSize` limit |
-| `1009` | Message Too Big | Message too large to process | Payload exceeds server limits (default: 4MB) |
-| `1011` | Internal Error | Server encountered an error | Unhandled exception in gRPC handler |
-| `1012` | Service Restart | Server is restarting | Planned maintenance or deployment |
-| `1013` | Try Again Later | Server overloaded | Rate limiting or resource exhaustion |
-| `4000` | (private) PONG timeout | Client closed the socket itself | No PONG arrived within the keep-alive watchdog; the client reconnects |
-| `4001` | (private) Subprotocol not selected | Client closed the socket itself | The socket opened without a selection the client had offered. **Not** retried. Unreachable in a conforming host, which fails the handshake before `onopen` — see [Subprotocol authentication](#subprotocol-authentication) |
+**Code 1006 (Abnormal Closure)** — no close frame: a network drop, a refused handshake (403, 401,
+or 503 while the server shuts down; the browser never shows the status), a handshake that did not
+complete within `connectTimeout`, or the server dropping a slow consumer after `WriteTimeout`.
+- **Client reconnects**: normal during network instability; the exponential backoff handles it.
+- **Client cannot reconnect**: check server availability, the Origin allowlist, the ticket flow,
+  firewall rules and proxy timeouts.
 
-**Common scenarios:**
+**Code 1001 (Going Away)** — the server shut down, or its keep-alive got no PONG within
+`KeepAliveTimeout`. The client reconnects.
 
-**Code 1006 (Abnormal Closure):**
-- **Client reconnects immediately**: Normal behavior during network instability. The client's exponential backoff will handle reconnection.
-- **Client cannot reconnect**: Check server availability, firewall rules, or proxy timeout settings.
+**Code 1008 (Policy Violation)** — the server revoked the session (`CloseConnectionsWhere`). The
+client enters `auth_failed` and does not reconnect until `connect()` or `reconnect()`.
 
-**Code 1008 or 1009 (Frame/Message Too Big):**
+**Code 1009 (Message Too Big)** and `RESOURCE_EXHAUSTED` calls — a frame over the size limit:
 - Increase `maxFrameSize` in the client config if you're sending large messages:
   ```typescript
   const config: NgGoRpcConfig = {
     maxFrameSize: 16 * 1024 * 1024  // 16MB
   };
   ```
-- Ensure your server's `MaxPayloadSize` is also increased if needed.
+- Increase the server's `MaxPayloadSize` to match; keep the client's `maxFrameSize` no larger.
 
 **Code 1011 (Internal Error):**
 - Check server logs for panics or unhandled errors in your gRPC service handlers.
-- Verify that all required fields in your Protobuf messages are properly set.
+
+**Code 4000** — the client closed the socket itself: no PONG within `pongTimeout`, or stream IDs
+exhausted. It reconnects.
 
 ### Connection Keeps Dropping
 
@@ -618,7 +934,7 @@ If `setAuthToken()` doesn't work as expected:
 
 2. **Server-side extraction**: Ensure your Go server extracts metadata correctly:
    ```text
-func (s *greeterService) SayHello(ctx context.Context, req *pb.HelloRequest) (*pb.HelloReply, error) {
+func (s *greeterService) SayHello(ctx context.Context, req *pb.HelloRequest) (*pb.HelloResponse, error) {
     md, ok := metadata.FromIncomingContext(ctx)
     if !ok {
         return nil, status.Error(codes.Unauthenticated, "no metadata")
@@ -633,16 +949,19 @@ func (s *greeterService) SayHello(ctx context.Context, req *pb.HelloRequest) (*p
 }
 ```
 
-3. **Token format**: By default, the token is sent as-is. If your server expects `Bearer <token>`, prepend it:
+3. **Token format**: The client sends the token as `authorization: Bearer <token>`. Pass the bare
+   token, without a `Bearer ` prefix:
    ```typescript
-   client.setAuthToken(`Bearer ${token}`);
+   client.setAuthToken(token);
    ```
 
 ### High CPU Usage in Angular App
 
 If you experience performance issues during high-frequency streaming:
 
-1. **Zone optimization**: The library already runs WebSocket events outside Angular's zone. Ensure you're not forcing change detection manually on every message.
+1. **Go zoneless**: the library never enters `NgZone`, so in a zoneless app a stream message costs
+   nothing until it updates a signal. Ensure you're not forcing change detection manually on every
+   message.
 
 2. **Use OnPush strategy**: In components that display stream data:
    ```typescript

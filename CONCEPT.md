@@ -1,343 +1,230 @@
-# Architecting NgGoRPC: A Comprehensive Specification for Bidirectional gRPC over WebSockets in Angular and Go
+# NgGoRPC Architecture
 
-**An Architectural Blueprint for High-Performance, Bidirectional RPC between Angular Frontends and Go Backends.**
-
----
-
-## 1. Introduction and Architectural Imperatives
-
-The convergence of rich client-side applications and high-performance microservices has necessitated protocols that support rigorous type safety, low latency, and bidirectional data flow. While the gRPC framework, backed by Protocol Buffers (Protobuf), has become the industry standard for inter-service communication, its integration into the browser environment remains fraught with complexity. The inherent limitations of browser networking APIs—specifically their inability to directly expose HTTP/2 framing and the fragmented support for HTTP trailers—have led to the development of the gRPC-Web standard. However, this standard largely functions as a compromise, necessitating intermediate proxies like Envoy and frequently degrading to HTTP/1.1 semantics that preclude true bidirectional streaming.
-
-This report articulates the architectural specification and implementation roadmap for **NgGoRPC**, a bespoke library designed to bridge Angular frontends and Go backends. Unlike existing adaptations that rely on request downgrading or heavy proxy infrastructure, NgGoRPC proposes a **native, multiplexed tunneling strategy over WebSockets**[^1]. This approach preserves the semantic richness of gRPC—including cancellation, deadlines, and concurrent streams—while leveraging the ubiquitous, persistent nature of the WebSocket protocol to bypass browser HTTP/2 restrictions.
-
-### 1.1 The State of RPC in the Browser
-
-Current solutions for consuming gRPC in browsers bifurcate into two primary approaches: the official gRPC-Web client and the Improbable Engineering gRPC-Web client. Both fundamentally rely on a translation layer. The browser sends a modified HTTP request (often text-encoded) which an edge proxy (e.g., Envoy) translates into native gRPC traffic for the backend[^3].
-
-While sufficient for unary calls and server-side streaming, this architecture falters with client-side and bidirectional streaming. The browser's `Fetch` and `XHR` APIs typically buffer upload bodies, preventing the incremental transmission required for true client streaming[^4].
-
-Consequently, developers requiring real-time, two-way interaction (e.g., chat applications, live telemetry, collaborative editing) often abandon gRPC for raw WebSockets, sacrificing the strict contract definition and code generation benefits of Protobuf[^6]. NgGoRPC aims to resolve this dichotomy by treating WebSockets not as a replacement for gRPC, but as a **transparent transport layer** for it.
-
-### 1.2 Architectural Objectives
-
-The proposed system allows an Angular application to invoke gRPC methods defined in `.proto` files directly against a Go server. The design is governed by four non-negotiable requirements:
-
-- **Full Duplex Multiplexing**: The library must support multiple concurrent gRPC calls (unary and streaming) over a single physical WebSocket connection to avoid head-of-line blocking and connection limits.
-- **Angular Zone Stability**: The implementation must decouple the high-frequency WebSocket event loop from Angular's Change Detection mechanism (`NgZone`) to prevent UI performance degradation, re-entering the zone only when application state mutates.
-- **Resilience**: The transport layer must handle network instability transparently, implementing automatic reconnection and message queuing without exposing these complexities to the consuming component.
-- **Seamless Tooling Integration**: The solution must integrate with existing code generation pipelines (`protoc`, `ts-proto`, `protoc-gen-go`), ensuring that the developer experience remains indistinguishable from standard gRPC usage[^8].
+How NgGoRPC carries gRPC between Angular frontends and Go backends, and why it is built this way.
+The wire format is specified in [PROTOCOL.md](PROTOCOL.md); transport choices and hardening are
+discussed in [docs/TRANSPORT-RESEARCH.md](docs/TRANSPORT-RESEARCH.md).
 
 ---
 
-## 2. Protocol Design: The NgGoRPC Wire Format
+## 1. Why a custom transport
 
-To tunnel gRPC over WebSockets effectively, we must replicate the framing and stream management capabilities of HTTP/2 at the application level. WebSockets provide a sequence of messages, but they lack the intrinsic concept of "streams" or "headers." Therefore, NgGoRPC introduces a lightweight binary framing protocol. This protocol encapsulates gRPC payloads, metadata, and control signals, allowing the receiver to demultiplex concurrent operations.
+Browsers do not expose HTTP/2 framing or trailers, so standard gRPC cannot run in them. gRPC-Web
+works around that by translating calls into HTTP requests through a proxy such as Envoy[^3]. It
+handles unary and server-streaming calls, but `fetch` cannot stream a request body in full duplex
+in every browser, so client-streaming and bidirectional calls are not available[^4].
 
-### 2.1 Binary Framing Specification
+NgGoRPC treats a persistent, full-duplex connection — a WebSocket, or WebTransport where possible —
+as a **transparent transport for gRPC**[^1]. The `.proto` files stay the single source of truth,
+generated code on both sides stays standard, and no proxy is required.
 
-Every WebSocket message transmitted by the library constitutes a **Frame**. To maximize throughput and minimize serialization overhead, the frame uses a rigid binary layout rather than a text-based format like JSON. This aligns with the binary nature of Protobuf and allows for zero-copy forwarding where supported by the runtime[^9].
+Design requirements:
 
-The frame structure is defined as follows:
-
-| Offset (Bytes) | Field       | Type   | Description                                                 |
-| :------------- | :---------- | :----- | :---------------------------------------------------------- |
-| `0`            | **Flags**   | `uint8`  | Control bits indicating frame type and state.               |
-| `1-4`          | **Stream ID** | `uint32` | Unique identifier for the logical gRPC stream (Big Endian). |
-| `5-8`          | **Length**    | `uint32` | The length of the payload in bytes (Big Endian).            |
-| `9...N`        | **Payload**   | `byte[]` | The Protobuf message, header block, or trailer block.       |
-
-#### 2.1.1 Flag Definitions
-
-The first byte (`Offset 0`) is critical for parsing efficiency. It allows the receiver to determine the nature of the payload without inspecting the body.
-
-- `0x01` (**HEADERS**): Indicates the payload contains initial RPC metadata. For the client, this includes the service path (e.g., `/mypackage.Greeter/SayHello`). For the server, this represents initial response headers.
-- `0x02` (**DATA**): Indicates the payload is a serialized Protobuf message.
-- `0x04` (**TRAILERS**): Indicates the payload contains the final status of the RPC call (`grpc-status`, `grpc-message`). This frame implies the end of the stream.
-- `0x08` (**RST_STREAM**): A control signal to terminate a stream abnormally (e.g., cancellation or internal error).
-- `0x10` (**EOS**): End of Stream flag. Can be combined with `DATA` or `TRAILERS` to signal that no further messages will be sent on this stream.
-
-#### 2.1.2 Stream Identifier Semantics
-
-To support multiplexing, every RPC call is assigned a unique **Stream ID**. This mirrors HTTP/2 semantics:
-
-- **Client-Initiated Streams**: The Angular client generates **odd-numbered** IDs (1, 3, 5...).
-- **Server-Initiated Streams**: Reserved for future use (e.g., server push), utilizing **even-numbered** IDs.
-- **ID Reuse**: Stream IDs **cannot** be reused within the lifespan of a single WebSocket connection to prevent race conditions where a late-arriving frame from a closed stream is misattributed to a new stream[^11].
-
-### 2.2 The RPC Lifecycle over WebSocket
-
-The interaction model translates the gRPC state machine into WebSocket frames.
-
-1.  **Invocation (Client → Server)**: When an Angular component subscribes to a gRPC method, the client library allocates a new Stream ID (e.g., `101`). It constructs a `HEADERS` frame containing the method name and any authorization tokens. This is immediately followed by one or more `DATA` frames containing the request parameters. If the call is unary, the `EOS` flag is set on the data frame.
-
-2.  **Processing (Server → Client)**: The Go server decodes the `HEADERS` frame, routes the request to the appropriate service handler, and invokes the method. As the handler produces responses (via `Send()`), the library wraps each Protobuf message in a `DATA` frame tagged with ID `101` and writes it to the WebSocket.
-
-3.  **Termination (Server → Client)**: Upon completion of the handler, the server sends a `TRAILERS` frame. This frame contains the canonical gRPC status code (e.g., `0` for OK, `14` for Unavailable). The reception of the `TRAILERS` frame by the client triggers the completion of the RxJS `Observable`, closing the stream[^13].
-
-### 2.3 Flow Control and Backpressure
-
-A significant challenge in tunneling protocols is flow control. In standard gRPC (HTTP/2), window updates prevent a fast sender from overwhelming a slow receiver. WebSockets operate over TCP, which provides transport-level backpressure, but this applies to the entire connection, not individual streams.
-
-For the initial version of NgGoRPC, we rely on the **underlying TCP backpressure mechanism**. If the Angular client cannot process frames fast enough, the TCP receive window fills, causing the Go server's `conn.Write` to block. This effectively throttles all streams. While suboptimal for scenarios with mixed high-priority and low-priority streams, this approach drastically simplifies implementation while remaining sufficient for most UI-driven applications. Future iterations may implement application-level `WINDOW_UPDATE` frames similar to HTTP/2[^12].
+- **Multiplexing.** Many concurrent unary and streaming calls share one connection, and one slow
+  or busy stream does not hold up the others.
+- **Zoneless Angular.** Messages reach templates through signals; the transport never drives
+  change detection itself.
+- **Resilience.** Reconnection with exponential backoff, keep-alive, and honest failure: a call
+  that was cut off fails with `UNAVAILABLE` so the caller can retry.
+- **Standard tooling.** `protoc`, `ts-proto` and `protoc-gen-go-grpc`, used unchanged[^8].
+- **Bounded resources.** A slow or malicious peer cannot make either side buffer without bound.
 
 ---
 
-## 3. Frontend Architecture: The Angular Implementation
+## 2. Wire format
 
-The frontend implementation centers on integrating the protocol with Angular's reactive paradigms. The library serves as a transport adapter for clients generated by `ts-proto`, managing the complexity of socket lifecycle, multiplexing, and zone management.
+Every frame has a 9-byte header — flags, stream ID, payload length — followed by the payload: a
+Protobuf message, a header or trailer block, or a flow-control credit. A rigid binary layout
+matches the binary nature of Protobuf and keeps parsing to a few `DataView` reads[^9].
 
-### 3.1 The `NgGoRpcClient` Service
+An RPC is a stream with an odd, never reused ID, as in HTTP/2[^11]:
 
-The core of the library is the `NgGoRpcClient`, a singleton Angular service responsible for managing the WebSocket connection. It maintains a registry of active streams, mapping Stream IDs to RxJS `Subject` instances.
+1. The client sends `HEADERS` (method path and metadata), then one `DATA` frame per request
+   message. It ends its half of the stream with `EOS`: on the last `DATA` frame, or as a bare
+   `EOS` frame when the messages come from an Observable that completes later (or not at all).
+2. The server routes the path to its handler and sends one `DATA` frame per response.
+3. The server ends the stream with `TRAILERS | EOS` carrying `grpc-status`. On the client this
+   completes (or errors) the RxJS Observable[^13].
 
-#### 3.1.1 Connection Management with Exponential Backoff
+`RST_STREAM` cancels a stream in either direction. Stream `0` carries connection control:
+`PING`/`PONG` keep-alive, and the hello and settings that negotiate flow control.
 
-Robustness is paramount. Network fluctuations should not propagate errors to the UI unless the retry policy is exhausted. The client implements a reconnection loop using RxJS `retryWhen` logic.
+**Flow control.** HTTP/2 uses per-stream windows so one stream cannot starve the others[^12];
+NgGoRPC does the same. Each stream has a credit window per direction, and the receiver returns
+credit with `WINDOW_UPDATE` as it consumes. Underneath, both sides bound what a whole connection
+may buffer, so memory stays bounded even with peers that do not negotiate windows.
 
-The reconnection strategy is defined as follows:
+---
 
-- **Disconnect Detection**: The WebSocket `onclose` or `onerror` event fires.
-- **State Transition**: The client enters a `RECONNECTING` state. Active streams are not immediately errored; they are paused.
-- **Backoff Calculation**: The delay before the next attempt follows the formula `$Delay = \min(Cap, Base \times 2^{Attempt})$`. A typical configuration uses a `Base` of 1 second and a `Cap` of 30 seconds[^15].
-- **Re-establishment**: Upon successful reconnection, the client cannot transparently resume streams because gRPC is stateful (the server context is lost). Therefore, the client must error out pending streams with a `UNAVAILABLE` status, prompting the application logic (or a higher-level retry operator) to re-subscribe.
+## 3. Angular client
 
-### 3.2 Performance Optimization: The `NgZone` Strategy
+The client library is transport-agnostic toward generated code and zoneless toward Angular.
 
-Angular's change detection mechanism (Zone.js) patches global asynchronous events, including WebSocket messages. In high-throughput scenarios—such as a streaming price ticker receiving 50 updates per second—triggering a change detection cycle for every message can severely degrade rendering performance, leading to UI freezes[^17].
+### 3.1 `NgGoRpcClient`
 
-NgGoRPC mitigates this by initializing the WebSocket connection **outside the Angular zone**:
+One client owns one connection. It keeps a map from stream ID to an RxJS `Subject`, encodes
+outbound frames, and dispatches inbound frames to their stream.
 
-```typescript
-constructor(private ngZone: NgZone) {
-  this.ngZone.runOutsideAngular(() => {
-    this.socket = new WebSocket(url);
-    this.socket.binaryType = 'arraybuffer';
-    this.socket.onmessage = this.handleMessage.bind(this);
-  });
-}
-```
+- **Transport selection.** The client connects over WebSocket. If the server advertised a
+  WebTransport endpoint and the app opted in, the next connection tries WebTransport first and
+  falls back to WebSocket at once if it does not open. Both transports sit behind the same
+  socket-shaped interface, so the rest of the client does not know which one is in use.
+- **Reconnection.** On close the state becomes `Reconnecting` and the next attempt waits
+  `min(cap, base × 2^attempt)` (1 s base, 30 s cap by default)[^15]. A stream cannot survive a
+  reconnect — the server-side handler and its context are gone — so active streams fail with
+  `UNAVAILABLE` and requests issued while reconnecting wait in a queue until the socket opens.
+  `resilientStream()` re-issues a server stream after the reconnect with a fresh request, so the
+  server can resume from the last sequence number the client saw. A close that a retry cannot fix
+  (`1008` revocation, a refused credential) enters `AuthFailed` instead, and calls fail at once
+  until the app connects again after a new login; so do calls after `disconnect()`.
+- **Authentication.** A `subprotocols` callback runs on every attempt and may fetch a fresh
+  single-use ticket; throwing an `AuthenticationError` there (the ticket endpoint answered 401)
+  enters `AuthFailed`. Per-call metadata (`setAuthToken`, interceptors) goes into each `HEADERS`
+  frame.
+- **Flow control.** The client announces its window when the connection opens, grants credit as
+  messages arrive, and queues outbound `DATA` per stream until the server grants credit.
+- **Calls.** Every call is a cold Observable: subscribing sends it, unsubscribing cancels it with
+  `RST_STREAM`. Client and bidi calls take an Observable of requests and send each emission as
+  it arrives. Interceptors wrap every call.
 
-The `handleMessage` method parses the binary frame, extracts the Stream ID, and deserializes the Protobuf payload—all without triggering Angular. The library re-enters the zone only when emitting the final data to the consumer:
+### 3.2 Zoneless integration
 
-```typescript
-private handleMessage(event: MessageEvent) {
-  const frame = decodeFrame(event.data);
-  const subject = this.streamMap.get(frame.streamId);
-  
-  if (subject) {
-    // Deserialize strictly outside the zone
-    const message = this.protoRegistry.decode(frame.payload);
-    
-    // Re-enter zone ONLY for the notification
-    this.ngZone.run(() => {
-      subject.next(message);
-    });
-  }
-}
-```
+Angular is zoneless by default since version 21: change detection is scheduled by signal writes,
+not by intercepted browser events[^17]. A high-frequency stream therefore costs nothing until a
+signal changes. The client exposes its state as signals (`connectionState`, `reconnectAttempt`,
+`lastError`, `transport`) and its results as Observables, which applications bind with
+`toSignal`, `rxResource`, `rpcSignal()` (`nggorpc/signals`), or the `withRpcStream()` store
+feature (`nggorpc/ngrx`). Frame parsing, pings and credit never touch a signal, so protocol
+chatter is invisible to rendering[^19].
 
-This "selective re-entry" pattern ensures that parsing overhead and protocol chatter (like pings or keep-alives) remain invisible to Angular's dirty-checking mechanism, ensuring 60 FPS performance even under load[^19].
+Several tabs of one app can share a single connection (`nggorpc/multi-tab`): one tab is elected
+leader through the Web Locks API and owns the socket, the others proxy their calls to it over a
+`BroadcastChannel`.
 
 ### 3.3 Integration with `ts-proto`
 
-To ensure type safety, NgGoRPC integrates with `ts-proto`, a Protocol Buffers compiler plugin that generates idiomatic TypeScript interfaces and client classes. Crucially, it supports a generic `Rpc` interface that allows developers to inject a custom transport layer[^8].
-
-We configure `ts-proto` with the `--ts_proto_opt=returnObservable=true` flag. This alters the generated client signatures to return `Observable<Response>` instead of `Promise<Response>`, which is essential for streaming support[^21].
-
-The library implements the `Rpc` interface:
+`ts-proto` generates services as generic definitions (`outputServices=generic-definitions`)[^8].
+`WebSocketRpcTransport` takes a definition and a method and returns an Observable of the decoded
+response type:
 
 ```typescript
-export class WebSocketRpcTransport implements Rpc {
-  request(service: string, method: string, data: Uint8Array): Observable<Uint8Array> {
-    const streamId = this.generateStreamId();
-    const subject = new Subject<Uint8Array>();
-    this.streamMap.set(streamId, subject);
-    
-    // Send HEADERS and DATA frames
-    this.sendHeaders(streamId, service, method);
-    this.sendData(streamId, data);
-    
-    return subject.asObservable();
-  }
-}
+const transport = new WebSocketRpcTransport(client);
+transport.request(GreeterDefinition, GreeterDefinition.methods.sayHello, { name: 'Ada' })
+  .subscribe(reply => console.log(reply.message));
 ```
 
-This implementation allows the generated code (e.g., `userClient.getUser(...)`) to remain agnostic of the underlying WebSocket transport. The developer interacts with strongly-typed `Observables`, while the transport layer handles the framing and binary encoding transparently.
+The application works with strongly typed Observables; framing, encoding and transport are
+hidden.
 
 ---
 
-## 4. Backend Architecture: The Go Implementation
+## 4. Go server
 
-The backend library, `wsgrpc`, acts as a translation layer. It sits between the raw WebSocket connection and the standard gRPC service implementations. The goal is to allow developers to write standard gRPC handlers (`func (s *server) Method(...)`) without being aware they are serving traffic over WebSockets.
+The `wsgrpc` package lets standard gRPC handlers run unchanged over NgGoRPC.
 
-### 4.1 The `grpc.ServerStream` Adapter
+### 4.1 Service registry
 
-The core task is to satisfy the `grpc.ServerStream` interface. This interface is what generated gRPC code uses to interact with the client. `wsgrpc` must provide a custom implementation of this interface that reads from and writes to the WebSocket frames[^22].
-
-The adapter struct encapsulates the WebSocket connection and the specific Stream ID:
+`wsgrpc.Server` implements `grpc.ServiceRegistrar`, so generated code registers with it exactly as
+with a `grpc.Server`[^25]:
 
 ```go
-type WebSocketServerStream struct {
-    ctx        context.Context
-    conn       *WebSocketConn
-    streamID   uint32
-    recvChan   chan []byte // buffered channel for incoming DATA frames
-    headerSent bool
-}
-
-func (s *WebSocketServerStream) SendMsg(m interface{}) error {
-    // 1. Marshal the message using protobuf
-    data, err := proto.Marshal(m.(proto.Message))
-    if err != nil { 
-        return err 
-    }
-    
-    // 2. Wrap in a DATA frame
-    frame := NewFrame(s.streamID, FlagData, data)
-    
-    // 3. Write to the WebSocket (thread-safe)
-    return s.conn.WriteFrame(frame)
-}
-
-func (s *WebSocketServerStream) RecvMsg(m interface{}) error {
-    // 1. Wait for data from the read loop
-    select {
-    case data, ok := <-s.recvChan:
-        if !ok { 
-            return io.EOF 
-        }
-        // 2. Unmarshal into m
-        return proto.Unmarshal(data, m.(proto.Message))
-    case <-s.ctx.Done():
-        return s.ctx.Err()
-    }
-}
+s := wsgrpc.NewServer(wsgrpc.ServerOption{})
+pb.RegisterGreeterServer(s, &greeter{})
 ```
 
-This adapter allows the vast ecosystem of gRPC middleware (logging, auth, validation) to function correctly, as they interact with the standard `ServerStream` interface[^24].
+Internally it maps each full method name to its handler. Unary and stream interceptors are
+supported.
 
-### 4.2 Connection Handling and Multiplexing
+### 4.2 Connections
 
-The Go server uses the `nhooyr.io/websocket` library for its minimal API and high performance. The connection handler follows a robust concurrency pattern:
+A connection is anything that implements `FrameConn` (read a frame, write a frame, close): a
+WebSocket from `coder/websocket`, or a WebTransport stream through `StreamFrameConn`. Admission —
+the Origin allowlist, the `Authenticate` hook, subprotocol selection — happens before a connection
+reaches `ServeConn`, the same way for both transports.
 
-- **Read Loop**: A single goroutine reads messages from the WebSocket. It decodes the header to identify the Stream ID.
-- **Dispatch**:
-    - If the frame is `HEADERS` (new stream), the handler performs a registry lookup to find the corresponding gRPC method. It then spawns a new goroutine to execute the handler, passing it the `WebSocketServerStream`.
-    - If the frame is `DATA`, it routes the payload to the `recvChan` of the existing stream's adapter.
-- **Write Loop**: Since many WebSocket libraries do not support concurrent writes, the `WebSocketConn` wrapper must serialize all outgoing frames through a central channel or a `sync.Mutex`.
+Per connection:
 
-### 4.3 Service Registry Integration
+- **One read loop** decodes frames. `HEADERS` on a new stream looks up the method, enforces
+  `MaxConcurrentStreams`, and starts the handler in its own goroutine. `DATA` goes to that
+  stream's buffer; `RST_STREAM` cancels its context; stream-`0` frames are keep-alive and
+  settings.
+- **One writer goroutine** owns the transport's write side. Handlers enqueue frames into a queue
+  bounded in bytes, so `SendMsg` blocks when the client is slow — gRPC's own backpressure
+  contract — and a frame that cannot be written within `WriteTimeout` drops the connection.
+- **Inbound buffering** is bounded per stream by the negotiated window and per connection by
+  `MaxRecvQueueBytes`. The read loop never waits for a handler of a flow-controlled stream.
+- **Keep-alive and idle streams.** The server pings at `KeepAliveInterval` and closes the
+  connection if no pong arrives within `KeepAliveTimeout`; streams idle longer than `IdleTimeout`
+  are closed.
+- **Slow consumers.** `SlowConsumerPolicy` decides whether a stream that cannot get its frames
+  out is reset alone (`RST_STREAM RESOURCE_EXHAUSTED`) or waits as long as its connection lives.
+- **Shutdown.** `Shutdown` refuses new connections, resets running streams with
+  `RST_STREAM UNAVAILABLE` so clients can retry elsewhere or later, and closes every connection
+  with `1001`, all bounded by its context.
+- **Metrics.** `Stats()` exposes counters and gauges (active connections and streams, refusals by
+  cause, slow consumers, oversized frames) independent of logging.
 
-Standard gRPC servers use a complex internal registration mechanism. To integrate `wsgrpc`, we must expose a method to register service descriptions. The library provides a `wsgrpc.Server` that mimics the API of `grpc.Server`:
+### 4.3 The `grpc.ServerStream` adapter
 
-```go
-s := wsgrpc.NewServer()
-pb.RegisterGreeterServer(s, &myGreeterImpl{})
-```
-
-Internally, `wsgrpc` maintains a map of `FullMethodName -> StreamHandler`. When a `HEADERS` frame arrives with `/greeter.Greeter/SayHello`, the server looks up the handler and invokes it. This ensures that the code generation workflow for the backend remains completely standard—developers use `protoc-gen-go-grpc` exactly as they would for a TCP server[^25].
-
----
-
-## 5. Security Considerations and Production Readiness
-
-Deploying a custom transport protocol requires vigilance regarding security, particularly authentication and resource exhaustion.
-
-### 5.1 Authentication Strategy
-
-WebSockets do not support custom headers during the handshake in standard browser JavaScript APIs (specifically the `WebSocket` constructor). This limits the ability to pass `Authorization: Bearer <token>` directly[^26].
-
-NgGoRPC adopts a dual-strategy for authentication:
-
-1.  **Query Parameter Handshake**: The initial connection can include the token in the URL (`ws://api.host/rpc?token=xyz`). While effective, this risks logging tokens in server access logs.
-2.  **Protocol-Level Authentication (Preferred)**: The preferred strategy is to include authentication metadata in the `HEADERS` frame of every RPC call. The Angular client injects the token here. The Go backend's `StreamAdapter` extracts this and populates the `metadata.MD` in the context. This mimics standard gRPC metadata handling and allows for per-call authentication[^27].
-
-### 5.2 Resource Exhaustion and DoS Protection
-
-Multiplexing introduces a Denial of Service (DoS) vector. A malicious client could initiate thousands of streams without sending data, exhausting server goroutines.
-
-- **Stream Limits**: The `wsgrpc` server enforces a hard limit on `MaxConcurrentStreams` per connection (defaulting to 100). Attempts to open new streams beyond this limit result in a `RST_STREAM` frame with a `RESOURCE_EXHAUSTED` status.
-- **Idle Timeouts**: Streams that remain idle (no data exchange) beyond a configured threshold are forcibly closed by the server.
+Each RPC gets a `WebSocketServerStream` that implements `grpc.ServerStream`. `SendMsg` marshals the
+message, waits for stream credit and queue space, and enqueues a `DATA` frame. `RecvMsg` takes the
+next buffered message (returning credit to the client), `io.EOF` after the client's `EOS`, or the
+context's error after a cancel. Because handlers and interceptors see the standard interface,
+existing gRPC middleware for logging, authentication and validation works unchanged[^24].
 
 ---
 
-## 6. Implementation Roadmap
+## 5. Security
 
-This section defines the step-by-step execution plan for the engineering team.
-
-#### Phase 1: Protocol Definition & Tooling Setup
-- **Task 1.1**: Formalize the `PROTOCOL.md` specification, defining the exact bit-layout of the 9-byte header and error codes.
-- **Task 1.2**: Configure the frontend build pipeline. Install `ts-proto` and configure the `protoc` command to generate Observables (`returnObservable=true`).
-- **Task 1.3**: Configure the backend build pipeline with `protoc-gen-go-grpc`. Ensure that generated code interfaces match the expected `grpc.ServiceRegistrar` interface.
-
-#### Phase 2: Core Library Development
-- **Task 2.1 (Frontend)**: Implement the `FrameCodec` class in TypeScript using `DataView` for efficient Big-Endian parsing of the header.
-- **Task 2.2 (Frontend)**: Develop `NgGoRpcClient`. Implement the `connect()` method with `NgZone.runOutsideAngular`. Validate that binary frames are received correctly.
-- **Task 2.3 (Backend)**: Implement `wsgrpc.Server` using `nhooyr/websocket`. Create the read-loop that decodes frames and prints them to the console for verification.
-
-#### Phase 3: The Multiplexing Engine
-- **Task 3.1 (Frontend)**: Implement the `StreamMap` logic. Create the `RpcTransport` implementation that issues Stream IDs and returns a `Subject`. Connect this to the `ts-proto` generated client.
-- **Task 3.2 (Backend)**: Implement the `StreamRegistry`. Build the `StreamAdapter` that satisfies `grpc.ServerStream`. Wire up the `RecvMsg` and `SendMsg` methods to the WebSocket read/write loops.
-- **Task 3.3 (Integration)**: Execute a "Hello World" unary RPC. Verify the full round-trip: Angular → Frame → WS → Go → Handler → Reply → WS → Angular.
-
-#### Phase 4: Streaming & Resilience
-- **Task 4.1 (Frontend)**: Implement the logic for Streaming RPCs. Ensure that `Subject.next()` is called multiple times for incoming `DATA` frames and `Subject.complete()` is called on `TRAILERS`.
-- **Task 4.2 (Frontend)**: Implement the RxJS `retryWhen` logic. Create a comprehensive test case where the server is restarted, and the client automatically reconnects and retries the call.
-- **Task 4.3 (Optimization)**: Profile the Angular application using Chrome DevTools. Verify that WebSocket traffic does not trigger Change Detection until the final `next()` emission.
-
-#### Phase 5: Production Hardening
-- **Task 5.1**: Implement KeepAlive (Ping/Pong) frames to prevent load balancers (e.g., AWS ALB, Nginx) from dropping idle connections[^28].
-- **Task 5.2**: Add TLS support (`wss://`) and validate certificate handling in the Go server.
-- **Task 5.3**: Publish the Angular library to a private npm registry and the Go module to a private git repository.
+- **Transport security.** Production uses `wss://`; WebTransport is always TLS 1.3.
+- **Origin allowlist.** Browsers apply no same-origin policy to WebSockets, so the server checks
+  `Origin` exactly against `AllowedOrigins` before accepting (Cross-Site WebSocket Hijacking).
+- **Handshake authentication.** The browser `WebSocket` API cannot set an `Authorization`
+  header[^26], and URLs and `Sec-WebSocket-Protocol` are logged by intermediaries. The client
+  therefore offers a single-use ticket with a 30-second lifetime as a subprotocol; the server
+  redeems it once before accepting and binds the resulting principal to the connection. On
+  WebTransport the offer travels inside the encrypted session.
+- **Per-call authorisation.** Metadata in each `HEADERS` frame reaches handlers as gRPC
+  `metadata.MD`, as with any gRPC call[^27].
+- **Revocation.** `CloseConnectionsWhere` closes matching connections with `1008` when a session
+  is logged out or its rights change; the client enters `AuthFailed` instead of reconnecting.
+- **Resource limits.** Concurrent streams per connection (`MaxConcurrentStreams`, default 100,
+  refused with `RST_STREAM`), frame size (4 MiB), header size (16 KiB), byte-bounded queues in both
+  directions, per-stream windows, the slow-consumer write timeout and idle-stream timeouts.
 
 ---
 
-## 7. Comparison with Existing Solutions
+## 6. Comparison with existing solutions
 
-It is crucial to justify the investment in NgGoRPC by contrasting it with available alternatives.
+| Feature                    | NgGoRPC                                  | gRPC-Web (official)    | Improbable gRPC-Web     |
+| :------------------------- | :--------------------------------------- | :--------------------- | :---------------------- |
+| **Transport**              | WebSocket; WebTransport when available   | HTTP/1.1 or HTTP/2     | HTTP/1.1 or WebSocket   |
+| **Bidirectional streaming**| Full duplex from the browser             | Not supported          | Experimental            |
+| **Multiplexing**           | One connection, per-stream flow control  | Relies on HTTP/2       | One socket per stream   |
+| **Connection overhead**    | One handshake per connection             | One request per RPC    | One handshake per RPC   |
+| **Angular integration**    | Zoneless, signals                        | Manual                 | Manual                  |
+| **Proxy requirement**      | None                                     | Required (Envoy)       | Optional (Go wrapper)   |
+| **Reconnection**           | Built in                                 | N/A (stateless)        | Manual                  |
 
-| Feature                    | NgGoRPC (Proposed)                | gRPC-Web (Official)       | Improbable gRPC-Web          |
-| :------------------------- | :-------------------------------- | :------------------------ | :--------------------------- |
-| **Transport Protocol**     | WebSocket (TCP)                   | HTTP/1.1 or HTTP/2        | HTTP/1.1 or WebSocket        |
-| **Bidirectional Streaming**| **Native & Full Duplex**          | Not Supported             | Supported (Experimental)     |
-| **Multiplexing**           | **Application Layer (One Socket)**| Relies on HTTP/2          | One Socket per Stream        |
-| **Connection Overhead**    | Low (Single Handshake)            | High (Request per RPC)    | High (Handshake per RPC)     |
-| **Angular Integration**    | **Native (NgZone Optimized)**     | Manual / None             | Manual                       |
-| **Proxy Requirement**      | **None (Direct Connect)**         | Required (Envoy)          | Optional (Go Wrapper)        |
-| **Reconnection Logic**     | Built-in (Stateful)               | N/A (Stateless)           | Manual Implementation        |
-
-The comparative analysis reveals that NgGoRPC is the only solution that simultaneously solves the "Proxy Problem" and the "Bidirectional Problem" while respecting the specific performance constraints of the Angular framework. While Improbable's solution supports WebSockets, its implementation opens a new WebSocket connection for every single RPC call when multiplexing is not strictly enforced or available, leading to rapid resource exhaustion and firewall issues[^29]. NgGoRPC's strict single-socket multiplexing design avoids this pitfall.
-
----
-
-## 8. Conclusion
-
-The specification for NgGoRPC outlines a robust, high-performance transport layer that effectively modernizes RPC communication for Angular and Go applications. By accepting the complexity of implementing a custom framing protocol, the organization gains significant advantages: the elimination of operational overhead (Envoy), the unlocking of true real-time capabilities (bidirectional streaming), and the assurance of a responsive user interface (NgZone integration).
-
-This approach moves beyond "making it work" to "making it scale." It aligns with the best practices of modern web architecture—reactive streams, persistent connections, and strict type safety—providing a solid foundation for the next generation of real-time web applications.
+Improbable's WebSocket transport opens one socket per call, which multiplies handshakes and runs
+into connection limits and firewalls[^29]; NgGoRPC multiplexes all calls on one connection.
 
 ---
 
-## 9. References
+## 7. References
 
 [^1]: [HTTP, WebSocket, gRPC or WebRTC: Which Communication Protocol is Best For Your App?](https://getstream.io/blog/communication-protocols/)
 [^3]: [Can gRPC replace REST and WebSockets for Web Application Communication?](https://grpc.io/blog/postman-grpcweb/)
 [^4]: [improbable-eng/grpc-web: gRPC Web implementation for Golang and TypeScript](https://github.com/improbable-eng/grpc-web)
-[^6]: [gRPC vs Websockets? : r/golang - Reddit](https://www.reddit.com/r/golang/comments/1cgbm8e/grpc_vs_websockets/)
 [^8]: [stephenh/ts-proto: An idiomatic protobuf generator for TypeScript](https://github.com/stephenh/ts-proto)
 [^9]: [Encoding | Protocol Buffers Documentation](https://protobuf.dev/programming-guides/encoding/)
-[^10]: [WebSocket Framing: Masking, Fragmentation and More](https://www.openmymind.net/WebSocket-Framing-Masking-Fragmentation-and-More/)
 [^11]: [Does HTTP/2 make websockets obsolete? - Stack Overflow](https://stackoverflow.com/questions/28582935/does-http-2-make-websockets-obsolete)
 [^12]: [Why gRPC Uses HTTP2 - Arpit Bhayani](https://arpitbhayani.me/blogs/grpc-http2/)
 [^13]: [Why Does gRPC Insist on Trailers? : r/programming - Reddit](https://www.reddit.com/r/programming/comments/wiuf2f/why_does_grpc_insist_on_trailers/)
 [^15]: [RxJS: retry with exponential backoff - DEV Community](https://dev.to/this-is-learning/rxjs-retry-with-exponential-backoff-dpe)
-[^17]: [NgZone - Angular](https://angular.dev/api/core/NgZone)
+[^17]: [Zoneless - Angular](https://angular.dev/guide/zoneless)
 [^19]: [Terrible performance issues with websocket - every message triggering Angular change detection - Stack Overflow](https://stackoverflow.com/questions/44371180/terrible-performance-issues-with-websocket-every-message-triggering-angular-ch)
-[^21]: [bug: stream should force observable · Issue #59 · stephenh/ts-proto](https://github.com/stephenh/ts-proto/issues/59)
-[^22]: [Golang gRPC server-stream - Stack Overflow](https://stackoverflow.com/questions/41626668/golang-grpc-server-stream)
 [^24]: [grpc-ecosystem/go-grpc-middleware: Golang gRPC Middlewares](https://github.com/grpc-ecosystem/go-grpc-middleware)
 [^25]: [Basics tutorial | Go - gRPC](https://grpc.io/docs/languages/go/basics/)
 [^26]: [How we use gRPC to build a client/server system in Go : r/golang - Reddit](https://www.reddit.com/r/golang/comments/75ahl6/how_we_use_grpc_to_build_a_clientserver_system_in/)
 [^27]: [gRPC with Bidirectional Streaming for Real-Time Updates - Medium](https://medium.com/@rahul.jindal57/grpc-with-bidirectional-streaming-for-real-time-updates-df07e44e209c)
-[^28]: [stackrox/go-grpc-http1: A gRPC via HTTP/1 Enabling Library for Go](https://github.com/stackrox/go-grpc-http1)
 [^29]: [Multiplexed websocket support · Issue #198 · improbable-eng/grpc-web](https://github.com/improbable-eng/grpc-web/issues/198)
