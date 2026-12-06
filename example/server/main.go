@@ -3,15 +3,19 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
-	"github.com/helios57/NgGoRPC/wsgrpc"
-	pb "github.com/helios57/NgGoRPC/wsgrpc/generated"
+	"github.com/coder/websocket"
+	"github.com/helios57/NgGoRPC/wsgrpc/v2"
+	pb "github.com/helios57/NgGoRPC/wsgrpc/v2/generated"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -139,7 +143,8 @@ func (s *greeterServer) SayHello(ctx context.Context, req *pb.HelloRequest) (*pb
 	if ok {
 		authHeaders := md.Get("authorization")
 		if len(authHeaders) > 0 {
-			log.Printf("[Greeter] Authorization header received: %s", truncateForLog(authHeaders[0]))
+			// Never log the credential itself, not even a prefix of it.
+			log.Printf("[Greeter] Authorization header received")
 
 			// For testing purposes, verify the token format
 			// In production, you would validate the JWT token here
@@ -147,7 +152,7 @@ func (s *greeterServer) SayHello(ctx context.Context, req *pb.HelloRequest) (*pb
 			if authHeaders[0] == expectedToken {
 				log.Printf("[Greeter] ✓ Valid test token received")
 			} else {
-				log.Printf("[Greeter] ⚠ Token mismatch: got '%s', expected '%s'", truncateForLog(authHeaders[0]), truncateForLog(expectedToken))
+				log.Printf("[Greeter] ⚠ Token mismatch")
 			}
 		} else {
 			log.Printf("[Greeter] No authorization header found")
@@ -225,13 +230,19 @@ func truncateForLog(s string) string {
 }
 
 func main() {
+	// Optional WebTransport endpoint (see startWebTransport). The WebSocket
+	// connection advertises it, so the certificate hash must exist first.
+	wt := newWebTransportConfig()
+
 	// Create wsgrpc server with options
 	server := wsgrpc.NewServer(wsgrpc.ServerOption{
-		AllowedOrigins:    []string{"http://localhost:4200", "http://localhost:8352"}, // Allow dev and e2e origins
-		MaxPayloadSize:    4 * 1024 * 1024,                                            // 4MB
-		IdleTimeout:       5 * time.Minute,                                            // 5 minute idle timeout
-		IdleCheckInterval: 1 * time.Minute,                                            // 1 minute check interval
-		EnableLogging:     true,                                                       // Enable debug logging for demo
+		WebTransportURL:      wt.url,
+		WebTransportCertHash: wt.certHash,
+		AllowedOrigins:       []string{"http://localhost:4200", "http://localhost:8352"}, // Allow dev and e2e origins
+		MaxPayloadSize:       4 * 1024 * 1024,                                            // 4MB
+		IdleTimeout:          5 * time.Minute,                                            // 5 minute idle timeout
+		IdleCheckInterval:    1 * time.Minute,                                            // 1 minute check interval
+		EnableLogging:        true,                                                       // Enable debug logging for demo
 		// Select 'demo.v1' when the client offers it, and NOTHING when it does
 		// not — including when the client offers some other version. This server
 		// still ACCEPTS that upgrade (RFC 6455 allows selecting nothing); the
@@ -245,10 +256,10 @@ func main() {
 	pb.RegisterGreeterServer(server, greeterImpl)
 
 	// The audit endpoints, and the /ws wrapper that feeds them, exist for the e2e
-	// suite (e2e-tests/tests/subprotocol.spec.ts). ListenAndServe registers the
-	// WebSocket handler on "/", and a more specific pattern wins in
-	// http.ServeMux, so both /ws and /negotiations route here rather than into
-	// the upgrade path.
+	// suite (e2e-tests/tests/subprotocol.spec.ts). The WebSocket handler is
+	// mounted on "/" below, and a more specific pattern wins in http.ServeMux,
+	// so both /ws and /negotiations route here rather than into the upgrade
+	// path.
 	//
 	// DO NOT COPY /negotiations INTO A REAL SERVER. It publishes the offers
 	// verbatim, and an offer is where this pattern puts its credential — this is
@@ -275,9 +286,99 @@ func main() {
 		}
 	})
 
-	// Start the server
+	secure := registerTicketDemo(greeterImpl)
+	http.HandleFunc("/", server.HandleWebSocket)
+
+	closeWebTransport := wt.start(server)
+
+	// SIGTERM (docker stop) and SIGINT (Ctrl-C) end the process through a
+	// graceful shutdown and a normal return from main. A coverage build
+	// (go build -cover) writes its counters to GOCOVERDIR only on that path.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	log.Println("[Example Server] Starting NgGoRPC server on :8080")
-	if err := server.ListenAndServe(":8080"); err != nil {
-		log.Fatalf("[Example Server] Failed to start server: %v", err)
+	hs := &http.Server{Addr: ":8080", ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("[Example Server] Failed to start server: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	stop()
+	log.Println("[Example Server] Shutting down")
+
+	// Bounded well inside docker stop's 10 s grace period.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := hs.Shutdown(shutdownCtx); err != nil {
+		log.Printf("[Example Server] HTTP shutdown: %v", err)
 	}
+	for _, s := range []*wsgrpc.Server{server, secure} {
+		if err := s.Shutdown(shutdownCtx); err != nil {
+			log.Printf("[Example Server] wsgrpc shutdown: %v", err)
+		}
+	}
+	// After the wsgrpc shutdown, which has closed every WebTransport session
+	// with 1001: release the UDP listener.
+	if err := closeWebTransport(); err != nil {
+		log.Printf("[Example Server] WebTransport shutdown: %v", err)
+	}
+	log.Println("[Example Server] Stopped")
+}
+
+// registerTicketDemo shows the recommended production handshake: a single-use,
+// 30-second WebSocket ticket, minted by an authenticated HTTP endpoint and
+// offered as a subprotocol, plus server-side revocation on logout.
+//
+//	POST /api/ws-ticket   -> {"ticket": "..."}       (authenticated HTTP request)
+//	GET  /ws-secure       WebSocket, offering ["nggorpc.v1", "nggorpc.ticket.<ticket>"]
+//	POST /api/logout      closes that session's sockets with 1008
+//
+// THE SESSION HERE IS FAKED with an X-Demo-Session header so the demo runs
+// without a login. In a real server it is the session your HTTP auth middleware
+// established (cookie + CSRF token, or an Authorization header) — the ticket
+// endpoint is the ONE place the long-lived credential is checked, and it never
+// travels over the WebSocket handshake.
+func registerTicketDemo(greeter *greeterServer) *wsgrpc.Server {
+	tickets := wsgrpc.NewMemoryTicketStore()
+	secure := wsgrpc.NewServer(wsgrpc.ServerOption{
+		AllowedOrigins: []string{"http://localhost:4200", "http://localhost:8352"},
+		Subprotocols:   []string{"nggorpc.v1"},
+		Authenticate:   wsgrpc.TicketAuthenticator(tickets, "nggorpc.ticket."),
+	})
+	pb.RegisterGreeterServer(secure, greeter)
+
+	http.HandleFunc("POST /api/ws-ticket", func(w http.ResponseWriter, r *http.Request) {
+		session := r.Header.Get("X-Demo-Session") // stand-in for real session auth
+		if session == "" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		ticket, err := tickets.Issue(r.Context(), wsgrpc.TicketClaims{
+			Subject:   "demo-user",
+			SessionID: session,
+			Tenant:    "demo-school",
+		}, wsgrpc.DefaultTicketTTL)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]string{"ticket": ticket})
+	})
+	http.HandleFunc("/ws-secure", secure.HandleWebSocket)
+	http.HandleFunc("POST /api/logout", func(w http.ResponseWriter, r *http.Request) {
+		session := r.Header.Get("X-Demo-Session")
+		tickets.RevokeWhere(func(c wsgrpc.TicketClaims) bool { return c.SessionID == session })
+		n := secure.CloseConnectionsWhere(func(ci wsgrpc.ConnectionInfo) bool {
+			c, ok := ci.Principal.(*wsgrpc.TicketClaims)
+			return ok && c.SessionID == session
+		}, websocket.StatusPolicyViolation, "session revoked")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]int{"closed": n})
+	})
+	return secure
 }

@@ -1,34 +1,28 @@
-# Multi-stage build for Angular workspace
+# Demo app served by nginx. Build context: the repository root.
+#
+# COVERAGE (build arg, empty by default): when non-empty, the demo app is built
+# with the `coverage` configuration on top of `production`, which adds script
+# source maps so the E2E suite can map V8 coverage back to the client library
+# sources. The regular image ships no source maps.
 FROM node:26-alpine AS builder
 
-# Set working directory
+ARG COVERAGE=
+
 WORKDIR /app
 
-# Copy package files
 COPY frontend/package*.json ./
+RUN npm ci
 
-# Install dependencies
-RUN npm i
-
-# Copy source code
 COPY frontend/ ./
 
-# Build the library first
 RUN npm run build:lib
+RUN npm run build:demo -- --configuration "production${COVERAGE:+,coverage}"
 
-# Build the demo application
-RUN npm run build -- --configuration production
-
-# Production stage with nginx
 FROM nginx:alpine
 
-# Copy built application from builder stage
 COPY --from=builder /app/dist/demo-app/browser/ /usr/share/nginx/html/
-
-# Copy custom nginx configuration
 COPY demo-app/nginx.conf /etc/nginx/conf.d/default.conf
 
-# Expose port 80
 EXPOSE 80
 
 CMD ["nginx", "-g", "daemon off;"]

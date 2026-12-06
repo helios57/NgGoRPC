@@ -3,9 +3,19 @@ services:
     build:
       context: .
       dockerfile: example/Dockerfile
+      args:
+        # Non-empty: coverage-instrumented server, counters in /coverage
+        # (see example/Dockerfile and docs/TESTING.md).
+        COVERAGE: ${COVERAGE:-}
     container_name: nggorpc-backend
+    environment:
+      # WebTransport is reached directly over UDP, not through the nginx
+      # frontend: QUIC needs a layer-4 path end to end.
+      WEBTRANSPORT_ADDR: ":8443"
+      WEBTRANSPORT_URL: "https://localhost:8443/wt"
     ports:
       - "8080:8080"
+      - "8443:8443/udp"
     networks:
       - nggorpc-network
 
@@ -13,6 +23,9 @@ services:
     build:
       context: .
       dockerfile: demo-app/Dockerfile
+      args:
+        # Non-empty: demo app built with source maps for E2E coverage.
+        COVERAGE: ${COVERAGE:-}
     container_name: nggorpc-frontend
     ports:
       - "8352:80"
