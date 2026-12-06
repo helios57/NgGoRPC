@@ -8,8 +8,17 @@ on:
     branches: [ main, develop ]
 
 permissions:
-  id-token: write  # Required for OIDC
   contents: read
+
+env:
+  # Coverage gates in percent: Go statements, client library (TS) lines.
+  # *_UNIT gate the unit tests alone; *_MERGED gate unit + E2E. Ratchet: when
+  # coverage rises, raise the gate to the new value rounded down; never lower
+  # it. The target is 100. See docs/TESTING.md.
+  GO_COVERAGE_MIN_UNIT: 92
+  GO_COVERAGE_MIN_MERGED: 94
+  TS_COVERAGE_MIN_UNIT: 96
+  TS_COVERAGE_MIN_MERGED: 95
 
 jobs:
   go-build-test:
@@ -17,138 +26,151 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      # Disable Go workspace mode so commands operate only on the wsgrpc module.
-      # This avoids trying to resolve example/server's dependency on a non-existent tag
-      # github.com/helios57/NgGoRPC/wsgrpc v0.0.0 when go.work is present at repo root.
+      # Operate on the wsgrpc module alone; example/server reaches it through a
+      # replace directive.
       GOWORK: off
-    
+
     defaults:
       run:
         working-directory: ./wsgrpc
-    
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
-    
+
     - name: Set up Go
-      uses: actions/setup-go@v6
+      uses: actions/setup-go@v7
       with:
-        go-version: '1.26'
+        go-version: '1.27'
         cache-dependency-path: wsgrpc/go.sum
-    
+
     - name: Download dependencies
       run: go mod download
-    
+
     - name: Verify dependencies
       run: go mod verify
-    
+
     - name: Lint
       uses: golangci/golangci-lint-action@v9
       with:
-        version: latest
+        # Pinned so CI and local runs lint with the same rules; bump both together.
+        version: v2.15.0
         working-directory: wsgrpc
-    
+
     - name: Build
       run: go build -v ./...
-    
+
     - name: Run unit tests
-      run: go test -v -race -coverprofile=coverage.out -covermode=atomic $(go list ./... | grep -v '/generated')
-    
-    - name: Display coverage
-      run: go tool cover -func=coverage.out
-    
-    - name: Check coverage threshold
-      run: |
-        COVERAGE=$(go tool cover -func=coverage.out | grep total: | awk '{print $3}' | sed 's/%//')
-        echo "Total coverage: ${COVERAGE}%"
-        if (( $(echo "$COVERAGE < 80" | bc -l) )); then
-          echo "Error: Coverage ${COVERAGE}% is below the required 80% threshold"
-          exit 1
-        fi
-        echo "Coverage check passed: ${COVERAGE}% >= 80%"
-    
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v7
+      run: ../scripts/coverage/go-unit.sh ../coverage/go/unit -v
+
+    - name: Unit coverage per file and gate
+      run: ../scripts/coverage/go-report.sh "$GO_COVERAGE_MIN_UNIT" ../coverage/go/unit-report ../coverage/go/unit
+
+    - name: Upload unit coverage data
+      uses: actions/upload-artifact@v7
       with:
-        files: ./wsgrpc/coverage.out
-        flags: go
-        name: go-coverage
+        name: go-unit-coverage
+        path: coverage/go/unit/
+        retention-days: 7
+
+  # Network chaos suite (docs/TESTING.md): the wsgrpc server in-process behind
+  # a Toxiproxy container. A module of its own, so Testcontainers never enters
+  # wsgrpc's dependency graph; it reaches wsgrpc through a replace directive.
+  # Docker is required here: the tests fail instead of skipping when CI is set.
+  chaos:
+    name: Go - Network Chaos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GOWORK: off
+
+    defaults:
+      run:
+        working-directory: ./tests/chaos
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Set up Go
+      uses: actions/setup-go@v7
+      with:
+        go-version: '1.27'
+        cache-dependency-path: tests/chaos/go.sum
+
+    - name: Lint
+      uses: golangci/golangci-lint-action@v9
+      with:
+        # Same pin as the Go - Build & Test job.
+        version: v2.15.0
+        working-directory: tests/chaos
+
+    - name: Run chaos tests
+      run: go test -race -count=1 -timeout 5m ./...
 
   angular-build-test:
     name: Angular - Build & Test
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The unit tests run in Chromium (Vitest browser mode). The Playwright image
+    # ships the browser and its OS dependencies; its version must equal the
+    # `playwright` devDependency in frontend/package.json.
+    container:
+      image: mcr.microsoft.com/playwright:v1.65.2-noble
+      options: --ipc=host
 
     defaults:
       run:
         working-directory: ./frontend
-    
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
-    
+
     - name: Set up Node.js
-      uses: actions/setup-node@v6
+      uses: actions/setup-node@v7
       with:
         node-version: 26
         cache: 'npm'
         cache-dependency-path: frontend/package-lock.json
 
     - name: Install dependencies
-      run: npm i
-    
+      run: npm ci
+
     - name: Lint
       run: npm run lint
-    
+
     - name: Build library
       run: npm run build:lib
-    
-    # `client` is the only project with a unit-test target, and that is deliberate
-    # (2026-08-06). demo-app previously had one configured in angular.json and it
-    # could not run: the project has zero spec files, so the karma builder aborted
-    # with `TS18003: No inputs were found in config file
-    # projects/demo-app/tsconfig.spec.json`. Nothing invoked it, so it never fired
-    # — a configured target that would fail the moment anyone tried it.
-    #
-    # It was removed rather than backfilled with a smoke spec because demo-app is
-    # already covered twice over in this same workflow, and more strongly:
-    #   - "Build demo app" below AOT-compiles it (the repo's typecheck), and
-    #   - the e2e-tests job runs 9 Playwright suites against the real demo-app
-    #     image (demo-app/Dockerfile -> nginx :8352) wired to the live backend.
-    # A TestBed smoke spec would duplicate the weaker half of that.
-    #
-    # If demo-app ever gains real specs, restore a `test` target for it in
-    # angular.json together with a tsconfig.spec.json and add it here — a spec
-    # file with no target that runs it is the same false green in reverse.
+
+    # `client` is the only project with a unit-test target. demo-app has no
+    # specs: "Build demo app" AOT-compiles it, and the e2e-tests job drives it
+    # against the live backend.
     - name: Run unit tests with coverage
       run: npm run test:coverage
 
-    - name: Check coverage threshold
+    - name: Check unit coverage gate
       run: |
-        COVERAGE_FILE="coverage/client/coverage-summary.json"
-        if [ -f "$COVERAGE_FILE" ]; then
-          TOTAL_COVERAGE=$(cat $COVERAGE_FILE | jq '.total.lines.pct')
-          echo "Total line coverage: ${TOTAL_COVERAGE}%"
-          if (( $(echo "$TOTAL_COVERAGE < 80" | bc -l) )); then
-            echo "Error: Coverage ${TOTAL_COVERAGE}% is below the required 80% threshold"
-            exit 1
-          fi
-          echo "Coverage check passed: ${TOTAL_COVERAGE}% >= 80%"
-        else
-          echo "Warning: Coverage summary file not found at $COVERAGE_FILE"
-          exit 1
-        fi
-    
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v7
+        node -e '
+          const s = require("./coverage/client/coverage-summary.json").total.lines.pct;
+          const min = Number(process.env.TS_COVERAGE_MIN_UNIT);
+          console.log(`Client unit line coverage: ${s}% (gate: ${min}%)`);
+          if (!(s >= min)) { console.log(`::error::Client unit line coverage ${s}% is below the ${min}% gate`); process.exit(1); }
+        '
+
+    - name: Upload unit coverage data
+      uses: actions/upload-artifact@v7
       with:
-        files: ./frontend/coverage/client/lcov.info
-        flags: angular
-        name: angular-coverage
-    
+        name: ts-unit-coverage
+        path: |
+          frontend/coverage/client/coverage-final.json
+          frontend/coverage/client/coverage-summary.json
+          frontend/coverage/client/lcov.info
+        retention-days: 7
+
     - name: Build demo app
       run: npm run build:demo
-    
+
     - name: Archive library artifacts
       uses: actions/upload-artifact@v7
       with:
@@ -157,81 +179,101 @@ jobs:
         retention-days: 7
 
   e2e-tests:
-    name: E2E Tests
+    name: E2E Tests & Coverage
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     needs: [go-build-test, angular-build-test]
     env:
       COMPOSE_BAKE: true
-    
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
-    
+
+    - name: Set up Go
+      uses: actions/setup-go@v7
+      with:
+        go-version: '1.27'
+        cache: false
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: 26
+
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v4
-    
-    - name: Build Docker images
-      run: docker compose build
-    
-    - name: Start services
-      run: docker compose up -d
-    
-    - name: Wait for services to be ready
-      run: |
-        echo "Waiting for server to be ready..."
-        timeout 60 bash -c 'until curl -f http://localhost:8080/health 2>/dev/null || curl -f http://localhost:8080 2>/dev/null; do sleep 2; done' || echo "Server health check skipped"
-        # Frontend is published on host port 8352 (demo-app nginx -> :80); this is the
-        # baseURL the Playwright tests hit. The previous :4200 poll always timed out.
-        echo "Waiting for frontend to be ready..."
-        timeout 90 bash -c 'until curl -f http://localhost:8352 2>/dev/null; do sleep 2; done' || echo "Frontend health check skipped"
-        sleep 5
-    
+
+    # Builds coverage-enabled images, runs Playwright from the official image
+    # (browsers baked in, version pinned to e2e-tests' @playwright/test, no
+    # browser download on the runner), stops the backend gracefully so it writes
+    # its Go coverage counters, and copies them to coverage/go/e2e.
     - name: Run E2E tests
-      working-directory: ./e2e-tests
-      run: |
-        # Run Playwright inside the official image (Chromium + all OS deps baked in,
-        # version-matched to @playwright/test@1.61.1). This deliberately avoids
-        # `npx playwright install` on the host: its browser download reliably hangs
-        # after reaching 100% (post-download extraction never returns), which used to
-        # hold the runner for the full 6h job limit.
-        #   --network host  -> reach compose-published services on localhost
-        #                      (frontend :8352, backend :8080)
-        #   --ipc=host      -> recommended for Chromium in Docker (avoids /dev/shm crashes)
-        # The docker socket + CLI + group are mounted in because the network-resilience
-        # specs shell out to `docker stop/start nggorpc-backend` to simulate outages.
-        DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
-        docker run --rm --network host --ipc=host \
-          -u "$(id -u):$(id -g)" \
-          --group-add "$DOCKER_GID" \
-          -e HOME=/work \
-          -e CI=true \
-          -e BASE_URL=http://localhost:8352 \
-          -v "$PWD":/work -w /work \
-          -v /var/run/docker.sock:/var/run/docker.sock \
-          -v /usr/bin/docker:/usr/bin/docker:ro \
-          mcr.microsoft.com/playwright:v1.61.1-noble \
-          sh -c "npm ci && npx playwright test"
-    
+      run: scripts/e2e.sh
+
     - name: Upload Playwright report
-      if: always()
+      if: ${{ !cancelled() }}
       uses: actions/upload-artifact@v7
       with:
         name: playwright-report
         path: e2e-tests/playwright-report/
         retention-days: 30
-    
-    - name: Display service logs on failure
-      if: failure()
-      run: docker compose logs
-    
+
+    - name: Download unit coverage data (Go)
+      uses: actions/download-artifact@v8
+      with:
+        name: go-unit-coverage
+        path: coverage/go/unit
+
+    - name: Download unit coverage data (client)
+      uses: actions/download-artifact@v8
+      with:
+        name: ts-unit-coverage
+        path: frontend/coverage/client
+
+    - name: Go coverage, E2E only
+      run: scripts/coverage/go-report.sh 0 coverage/go/e2e-report coverage/go/e2e
+
+    - name: Go coverage, unit + E2E, and gate
+      run: scripts/coverage/go-report.sh "$GO_COVERAGE_MIN_MERGED" coverage/go/merged coverage/go/unit coverage/go/e2e
+
+    - name: Client coverage, unit + E2E, and gate
+      run: node e2e-tests/scripts/merge-coverage.mjs --min-lines "$TS_COVERAGE_MIN_MERGED"
+
+    - name: Upload coverage reports
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: coverage-reports
+        path: |
+          coverage/go/merged/coverage.out
+          coverage/ts/
+          e2e-tests/coverage/e2e/
+        retention-days: 30
+
+    - name: Upload Go coverage to Codecov
+      if: ${{ !cancelled() && hashFiles('coverage/go/merged/coverage.out') != '' }}
+      uses: codecov/codecov-action@v7
+      with:
+        files: ./coverage/go/merged/coverage.out
+        flags: go
+        name: go-coverage
+
+    - name: Upload client coverage to Codecov
+      if: ${{ !cancelled() && hashFiles('coverage/ts/lcov.info') != '' }}
+      uses: codecov/codecov-action@v7
+      with:
+        files: ./coverage/ts/lcov.info
+        flags: angular
+        name: angular-coverage
+
     - name: Stop services
       if: always()
       run: docker compose down
 
   publish-npm:
     name: Publish to NPM
-    needs: [e2e-tests]
+    needs: [e2e-tests, chaos]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     if: startsWith(github.ref, 'refs/tags/')
@@ -243,7 +285,7 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Set up Node.js
-      uses: actions/setup-node@v6
+      uses: actions/setup-node@v7
       with:
         node-version: 26
         registry-url: 'https://registry.npmjs.org'

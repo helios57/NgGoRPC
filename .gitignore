@@ -6,7 +6,7 @@ node_modules/
 /e2e-tests/playwright-report/
 /e2e-tests/test-results
 /e2e-tests/test-results.log
-# The e2e job runs the Playwright image with HOME=/work (see ci.yml), so npm
+# The e2e job runs the Playwright image with HOME=/work (see scripts/e2e.sh), so npm
 # drops its cache and logs into the checkout rather than into a real home dir.
 /e2e-tests/.cache/
 /e2e-tests/.npm/
@@ -18,3 +18,11 @@ node_modules/
 # `go build` output in example/server (the dir and the binary share a name)
 /example/server/server
 /example/server/server.exe
+
+# Coverage output (docs/TESTING.md)
+/coverage/
+/frontend/coverage/
+/e2e-tests/coverage/
+
+# Vitest browser-mode failure screenshots and attachments
+/frontend/.vitest/
