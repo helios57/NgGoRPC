@@ -4,7 +4,7 @@ Notable changes to the Angular client (`nggorpc` on npm) and the Go server modul
 (`github.com/helios57/NgGoRPC/wsgrpc/v2`, tagged `wsgrpc/vX.Y.Z`). The wire protocol has its own
 version in `PROTOCOL.md`.
 
-## 2.0.0 (unreleased): protocol 1.2
+## 2.0.0 (2026-12-06): protocol 1.2
 
 Changes relative to 1.x. The *Breaking* sections list what callers must change;
 `docs/TRANSPORT-RESEARCH.md` explains the reasoning.
