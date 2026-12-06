@@ -6,9 +6,10 @@
 # Exit on error
 set -e
 
-# Directories
-PROTO_DIR="../../proto"
-OUT_DIR="../generated"
+# Directories, relative to this script so it runs from any working directory
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROTO_DIR="$SCRIPT_DIR/../../proto"
+OUT_DIR="$SCRIPT_DIR/../generated"
 
 # Create output directory if it doesn't exist
 mkdir -p "$OUT_DIR"

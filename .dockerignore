@@ -1,0 +1,13 @@
+# Build context for example/Dockerfile and demo-app/Dockerfile is the repo root.
+# Keep host installs and build/test output out of it: the images install and
+# build from source themselves.
+.git
+**/node_modules
+frontend/dist
+frontend/.angular
+frontend/coverage
+e2e-tests
+coverage
+wsgrpc/coverage
+wsgrpc/coverage.out
+example/server/server

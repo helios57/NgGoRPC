@@ -12,57 +12,51 @@ This document outlines the process for creating and publishing releases of NgGoR
 
 ### 1. Prepare the Release
 
-1. **Ensure all tests pass**
+1. **Ensure CI is green on the release commit.** The `CI` workflow runs the Go unit tests, the
+   client unit tests, the E2E suite and the network chaos suite, and enforces the coverage gates
+   (`*_COVERAGE_MIN_*` in `.github/workflows/ci.yml`). To run the same locally (see
+   [docs/TESTING.md](docs/TESTING.md)):
    ```bash
-   # Run Go tests
-   cd wsgrpc
-   go test -v -race -coverprofile=coverage.out ./...
-   
-   # Run Angular tests (writes coverage/client/coverage-summary.json, which the
-   # CI threshold check below reads)
-   cd ../frontend
-   npm run test:coverage
-   
-   # Run E2E tests
-   cd ../e2e-tests
-   npm test
+   scripts/coverage/go-unit.sh coverage/go/unit                                  # Go unit tests
+   (cd frontend && npm run test:coverage)                                        # client unit tests
+   scripts/e2e.sh                                                                # E2E (Docker)
+   (cd tests/chaos && GOWORK=off go test -race -count=1 ./...)                   # chaos (Docker)
+   scripts/coverage/go-report.sh <GO_COVERAGE_MIN_MERGED> coverage/go/merged coverage/go/unit coverage/go/e2e
+   node e2e-tests/scripts/merge-coverage.mjs --min-lines <TS_COVERAGE_MIN_MERGED>
    ```
+   Take the two thresholds from the `env` block of `ci.yml`.
 
-2. **Verify code coverage meets thresholds**
-   - Go coverage should be ≥ 80%
-   - Angular coverage should be ≥ 80%
-
-3. **Update documentation**
-   - Review and update README.md if needed
-   - Update any API documentation changes
-   - Review CHANGELOG.md or create one if it doesn't exist
+2. **Update documentation**
+   - Review README.md, the client README and SECURITY.md for API changes
+   - Move the `CHANGELOG.md` entry from *unreleased* to the version and date (breaking changes
+     first, with migration notes); bump the protocol version in `PROTOCOL.md` if the wire format
+     changed
 
 ### 2. Version Bump
 
-1. **Update Angular package version**
-   ```bash
-   cd frontend/projects/client
-   # Edit package.json and update version field
-   # Example: "version": "1.2.0"
-   ```
+1. **Angular package version**: set `version` in `frontend/projects/client/package.json`. CI
+   publishes with the version taken from the tag, so keep the two equal.
 
-2. **Update Go module version (optional for Go)**
-   - Go uses Git tags for versioning, but you may document the version in comments
+2. **Go module version**
+   - Go takes the version from the tag (step 3). A new major version also changes the module
+     path suffix in `wsgrpc/go.mod` (`…/wsgrpc/v2` → `…/wsgrpc/v3`) and every import of it.
 
 3. **Commit version changes**
    ```bash
-   git add .
-   git commit -m "chore: bump version to vX.Y.Z"
+   git add frontend/projects/client/package.json CHANGELOG.md
+   git commit -m "chore: release vX.Y.Z"
    git push origin main
    ```
 
 ### 3. Create Git Tag
 
-1. **Tag the release**
+1. **Tag the release** — two tags on the same commit:
    ```bash
-   git tag -a vX.Y.Z -m "Release version X.Y.Z"
-   git push origin vX.Y.Z
+   git tag -a vX.Y.Z -m "Release version X.Y.Z"               # npm (CI publishes on it)
+   git tag -a wsgrpc/vX.Y.Z -m "wsgrpc version X.Y.Z"         # Go module in wsgrpc/
+   git push origin vX.Y.Z wsgrpc/vX.Y.Z
    ```
+   Go resolves a module in a subdirectory only through tags prefixed with that directory.
 
 2. **Tag format**
    - Use semantic versioning: `vMAJOR.MINOR.PATCH`
@@ -70,28 +64,26 @@ This document outlines the process for creating and publishing releases of NgGoR
    - `vMINOR`: New features (backward compatible)
    - `vPATCH`: Bug fixes (backward compatible)
 
-### 4. Build Release Artifacts
+### 4. Publish to npm (automatic)
 
-1. **Build Angular library**
-   ```bash
-   cd frontend
-   npm run build:lib
-   ```
-   
-   Artifacts will be in: `frontend/dist/client/`
+On a `vX.Y.Z` tag the `Publish to NPM` job runs after `E2E Tests & Coverage` and
+`Go - Network Chaos` pass. It takes the library built by `Angular - Build & Test`
+(`frontend/dist/client`), sets its version from the tag and runs
+`npm publish --provenance --access public` (npm trusted publishing over OIDC).
 
-2. **Go library** (no build needed)
-   - Go packages are distributed via source code
-   - Users will import directly from GitHub
-
-### 5. Publish to npm (Optional)
-
-If publishing the Angular library to npm:
+Publishing by hand is the exception, for example when CI is unavailable:
 
 ```bash
-cd frontend/dist/client
+cd frontend
+npm run build:lib
+cd dist/client
 npm publish --access public
 ```
+
+### 5. Go module
+
+Nothing to build or upload: Go fetches the source through the `wsgrpc/vX.Y.Z` tag. Check that
+`go get github.com/helios57/NgGoRPC/wsgrpc/v2@vX.Y.Z` resolves.
 
 ### 6. Create GitHub Release
 
@@ -155,9 +147,7 @@ If a release needs to be rolled back:
    npm unpublish nggorpc@X.Y.Z
    ```
    The published name is `nggorpc` (see `frontend/projects/client/package.json`).
-   `@nggorpc/client` is only the local tsconfig path alias used inside this repo — a
-   rollback aimed at that name unpublishes nothing while the bad version stays live.
-   Note: npm unpublish has time restrictions (24 hours)
+   Note: npm unpublish has time restrictions (72 hours after publishing)
 
 3. **Mark GitHub release as pre-release or delete it**
 
@@ -165,52 +155,31 @@ If a release needs to be rolled back:
 
 5. **Create a new patch release with the fix**
 
-## CI/CD Integration (Future)
+## CI/CD Integration
 
-The CI pipeline in `.github/workflows/ci.yml` can be extended to:
-
-1. **Automatically create releases on tag push**
-2. **Build and upload artifacts to GitHub Releases**
-3. **Publish to npm registry automatically**
-4. **Run additional release verification tests**
-
-Example workflow addition:
-```yaml
-on:
-  push:
-    tags:
-      - 'v*'
-
-jobs:
-  release:
-    name: Create Release
-    runs-on: ubuntu-latest
-    steps:
-      - name: Create GitHub Release
-        uses: actions/create-release@v1
-        # ... configuration
-```
+`.github/workflows/ci.yml` runs on pushes and pull requests to `main` and `develop` and on tags. The
+jobs are `Go - Build & Test`, `Go - Network Chaos`, `Angular - Build & Test`,
+`E2E Tests & Coverage` and, on tags only, `Publish to NPM`. GitHub releases are created by hand
+(step 6).
 
 ## Checklist
 
 Before releasing, ensure:
 
-- [ ] All tests pass (unit, integration, E2E)
-- [ ] Code coverage meets thresholds (≥80%)
+- [ ] CI green: unit, E2E and chaos suites
+- [ ] Coverage gates in `ci.yml` pass
 - [ ] Documentation is up to date
-- [ ] Version bumped in package.json
-- [ ] Git tag created
+- [ ] Version bumped in `frontend/projects/client/package.json`, `CHANGELOG.md` entry dated
+- [ ] Tags `vX.Y.Z` and `wsgrpc/vX.Y.Z` pushed
 - [ ] Release notes written
 - [ ] Artifacts built and verified
 - [ ] Release published on GitHub
-- [ ] npm package published (if applicable)
+- [ ] npm package published by CI
 - [ ] Team notified
 
 ## Support Policy
 
-- **Latest major version**: Full support
-- **Previous major version**: Security fixes only
-- **Older versions**: No support (upgrade recommended)
+See [SECURITY.md](SECURITY.md#supported-versions): only the latest major version (2.x) is supported.
 
 ## Questions or Issues?
 

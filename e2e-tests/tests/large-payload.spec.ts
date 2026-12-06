@@ -1,4 +1,4 @@
-import {expect, test} from '@playwright/test';
+import {expect, test} from '../fixtures/test';
 
 /**
  * Large Payload E2E Test Suite

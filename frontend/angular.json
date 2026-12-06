@@ -10,30 +10,39 @@
     "client": {
       "projectType": "library",
       "root": "projects/client",
-      "sourceRoot": "projects/client/src",
+      "sourceRoot": "projects/client",
       "prefix": "nggorpc",
       "architect": {
         "build": {
-          "builder": "@angular/build:ng-packagr",
+          "builder": "@angular/build:library",
           "options": {
-            "project": "projects/client/ng-package.json"
+            "tsConfig": "projects/client/tsconfig.lib.json",
+            "outputPath": "dist/client"
           },
           "configurations": {
             "production": {
               "tsConfig": "projects/client/tsconfig.lib.prod.json"
             },
             "development": {
-              "tsConfig": "projects/client/tsconfig.lib.json"
+              "compilationMode": "full"
             }
           },
           "defaultConfiguration": "production"
         },
         "test": {
-          "builder": "@angular-devkit/build-angular:karma",
+          "builder": "@angular/build:unit-test",
           "options": {
-            "karmaConfig": "projects/client/karma.conf.js",
             "tsConfig": "projects/client/tsconfig.spec.json",
-            "polyfills": []
+            "browsers": [
+              "ChromiumHeadless"
+            ],
+            "coverageReporters": [
+              "json",
+              "json-summary",
+              "lcov",
+              "text",
+              "text-summary"
+            ]
           }
         },
         "lint": {
@@ -118,12 +127,22 @@
               "optimization": false,
               "extractLicenses": false,
               "sourceMap": true
+            },
+            "coverage": {
+              "sourceMap": {
+                "scripts": true,
+                "styles": false,
+                "vendor": false
+              }
             }
           },
           "defaultConfiguration": "production"
         },
         "serve": {
           "builder": "@angular/build:dev-server",
+          "options": {
+            "proxyConfig": "projects/demo-app/proxy.conf.json"
+          },
           "configurations": {
             "production": {
               "buildTarget": "demo-app:build:production"
@@ -147,32 +166,6 @@
           }
         }
       }
-    }
-  },
-  "schematics": {
-    "@schematics/angular:component": {
-      "type": "component"
-    },
-    "@schematics/angular:directive": {
-      "type": "directive"
-    },
-    "@schematics/angular:service": {
-      "type": "service"
-    },
-    "@schematics/angular:guard": {
-      "typeSeparator": "."
-    },
-    "@schematics/angular:interceptor": {
-      "typeSeparator": "."
-    },
-    "@schematics/angular:module": {
-      "typeSeparator": "."
-    },
-    "@schematics/angular:pipe": {
-      "typeSeparator": "."
-    },
-    "@schematics/angular:resolver": {
-      "typeSeparator": "."
     }
   }
 }

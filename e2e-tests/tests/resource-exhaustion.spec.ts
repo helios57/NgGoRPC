@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../fixtures/test';
 
 /**
  * Resource Exhaustion (DoS Protection) E2E Test Suite

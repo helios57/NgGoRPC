@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../fixtures/test';
 
 test('should handle large metadata (15KB)', async ({ page }) => {
     // Navigate and wait for connection

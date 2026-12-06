@@ -21,6 +21,7 @@ export const FrameFlags = {
   EOS: 0x10,          // End of Stream - no further frames on this stream
   PING: 0x20,         // Keep-alive ping frame
   PONG: 0x40,         // Keep-alive pong response frame
+  WINDOW_UPDATE: 0x80, // Per-stream flow-control credit (4-byte big-endian increment)
 } as const;
 
 /**
@@ -59,6 +60,16 @@ export function encodeFrame(streamId: number, flags: number, payload: Uint8Array
   frame.set(payload, headerSize);
 
   return frame;
+}
+
+/**
+ * Encodes a bare EOS frame: flags exactly `EOS` and an empty payload. It
+ * half-closes the sender's side of a stream whose last message was already
+ * sent (or that sends none): the end of a client-streaming or bidi call whose
+ * messages are produced over time.
+ */
+export function encodeEndOfStream(streamId: number): Uint8Array<ArrayBuffer> {
+  return encodeFrame(streamId, FrameFlags.EOS, new Uint8Array(0));
 }
 
 /**

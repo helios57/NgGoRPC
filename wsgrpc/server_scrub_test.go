@@ -15,7 +15,7 @@ import (
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	pb "github.com/helios57/NgGoRPC/wsgrpc/generated"
+	pb "github.com/helios57/NgGoRPC/wsgrpc/v2/generated"
 )
 
 // sensitiveConnDetail is an internal error string that must never reach the browser
@@ -67,7 +67,7 @@ func readUntilTrailers(t *testing.T, ctx context.Context, conn *websocket.Conn) 
 }
 
 // Vector 1: connection-level close-reason must not leak the internal error string.
-// We force a read error path that previously did conn.Close(StatusInternalError, err.Error()).
+// The close reason on a connection error must be generic, never err.Error().
 // The most reliable way to exercise the connection-error close path is to make
 // handleConnection return an error whose message contains the sensitive detail.
 // We do that via a tiny test seam: a per-server read-error hook used only in tests.

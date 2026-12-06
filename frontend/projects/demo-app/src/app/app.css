@@ -80,8 +80,14 @@ button:disabled {
   color: white;
 }
 
-.status.reconnecting {
+.status.reconnecting,
+.status.connecting {
   background-color: #FF9800;
+  color: white;
+}
+
+.status.auth_failed {
+  background-color: #7b1fa2;
   color: white;
 }
 

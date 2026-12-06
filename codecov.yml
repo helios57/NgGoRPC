@@ -1,0 +1,12 @@
+# The Go profile names files by import path; map the v2 module path back to the
+# directory it lives in.
+fixes:
+  - "github.com/helios57/NgGoRPC/wsgrpc/v2/::wsgrpc/"
+
+flags:
+  go:
+    paths:
+      - wsgrpc/
+  angular:
+    paths:
+      - frontend/projects/client/
